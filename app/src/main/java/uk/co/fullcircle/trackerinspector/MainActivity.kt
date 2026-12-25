@@ -159,6 +159,20 @@ class MainActivity : Activity() {
                     }
                 }
 
+                @Suppress("DEPRECATION")
+                override fun onCharacteristicRead(
+                    g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, statusCode: Int
+                ) {
+                    val value = characteristic.value ?: byteArrayOf()
+                    runOnUiThread {
+                        val message = if (characteristic.uuid == batteryCharacteristic && value.isNotEmpty())
+                            "Battery: ${value[0].toInt() and 0xff}%"
+                        else "Read ${characteristic.uuid}: ${value.joinToString(" ") { "%02X".format(it) }}"
+                        status.text = if (statusCode == BluetoothGatt.GATT_SUCCESS) message else "Read failed (status $statusCode)."
+                        Toast.makeText(this@MainActivity, status.text, Toast.LENGTH_LONG).show()
+                    }
+                }
+
                 override fun onCharacteristicRead(
                     g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, statusCode: Int
                 ) {
