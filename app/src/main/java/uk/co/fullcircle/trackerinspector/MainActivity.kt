@@ -53,12 +53,22 @@ class MainActivity : Activity() {
         val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
         if (adapter == null || !adapter.isEnabled) { status.text = "Bluetooth is switched off."; return }
         scanner = adapter.bluetoothLeScanner
+        if (scanner == null) {
+            status.text = "BLE scanner unavailable. Check that Bluetooth is enabled, then restart the phone."
+            return
+        }
         seen.clear()
         results.removeAllViews()
         status.text = "Scanning for 15 seconds…"
         scanButton.isEnabled = false
         scanning = true
-        try { scanner?.startScan(scanCallback) }
+        try {
+            val settings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setReportDelay(0)
+                .build()
+            scanner?.startScan(null, settings, scanCallback)
+        }
         catch (_: SecurityException) {
             status.text = "Bluetooth permission denied."
             scanButton.isEnabled = true
@@ -70,7 +80,10 @@ class MainActivity : Activity() {
                 try { scanner?.stopScan(scanCallback) } catch (_: SecurityException) {}
                 scanning = false
                 scanButton.isEnabled = true
-                status.text = "Scan complete. Select a device to inspect its GATT services."
+                status.text = if (seen.isEmpty())
+                    "Scan complete: Android delivered 0 BLE devices. Check Nearby devices permission and Bluetooth, then try again."
+                else
+                    "Scan complete: ${seen.size} device(s) found. Select one to inspect its GATT services."
             }
         }, 15_000)
     }
@@ -89,6 +102,10 @@ class MainActivity : Activity() {
                 })
             }
         }
+        override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            results.forEach { onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, it) }
+        }
+
         override fun onScanFailed(errorCode: Int) {
             runOnUiThread {
                 status.text = "Scan failed (code $errorCode)."
