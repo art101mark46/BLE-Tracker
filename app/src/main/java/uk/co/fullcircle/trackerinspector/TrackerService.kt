@@ -70,6 +70,7 @@ class TrackerService : Service() {
     val seen = linkedMapOf<String, Seen>()
     val sessions = linkedMapOf<String, Session>()
     val retry = mutableMapOf<String, Long>()
+    private val connectionFailures = mutableMapOf<String, Int>()
     val incompatible = mutableSetOf<String>()
     private var active = false
     var enrolling = false
@@ -81,6 +82,9 @@ class TrackerService : Service() {
     private var bluetoothWasOn = false
     private var callbacks = 0
     private var recoveryProbe = false
+    private var idleWindows = 0
+    private var idleGap = false
+    private var matchedSaved = false
     private var scanProgressAt = 0L
     private var receiverRegistered = false
     private val bluetoothReceiver = object : BroadcastReceiver() {
@@ -144,6 +148,13 @@ class TrackerService : Service() {
     }
 
     var observer: (() -> Unit)? = null
+        set(value) {
+            field=value
+            if(value!=null && active) {
+                if(idleGap) { nextScan=minOf(nextScan,now()); idleGap=false }
+                main.removeCallbacks(tick); main.post(tick)
+            }
+        }
     private var ringingPhoneId: String? = null
     private var ringtone: Ringtone? = null
     private var soundTimeout: Runnable? = null
@@ -155,7 +166,7 @@ class TrackerService : Service() {
         super.onCreate()
         loadTags()
         paused=prefs.getBoolean("paused",false)
-        log("BLE-Tracker v0.5.1; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
+        log("BLE-Tracker v0.6.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
         try {
             val filter=IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             if(Build.VERSION.SDK_INT>=33) registerReceiver(bluetoothReceiver,filter,Context.RECEIVER_EXPORTED)
@@ -177,7 +188,11 @@ class TrackerService : Service() {
             else startForeground(41,notification)
         } catch (e: Exception) { log("Foreground service start failed: ${e.message}"); stopSelf(); return START_NOT_STICKY }
         if (!active) {
-            active=true; nextScan=now(); bluetoothWasOn=bluetoothOn()
+            active=true; bluetoothWasOn=bluetoothOn()
+            val fromBoot=intent?.action==Intent.ACTION_BOOT_COMPLETED
+            nextScan=now()+(if(fromBoot) 4000L else 0L)
+            recoveryProbe=fromBoot && bluetoothWasOn
+            if(fromBoot) log("Monitoring resumed after phone restart")
             main.removeCallbacks(tick); main.post(tick)
         }
         when(intent?.action) {
@@ -217,7 +232,7 @@ class TrackerService : Service() {
         paused=value
         prefs.edit().putBoolean("paused",value).apply()
         if (paused) { enrolling=false; stopScan("paused"); closeAll("paused"); stopPhoneSound() }
-        else { retry.clear(); incompatible.clear(); nextScan=now() }
+        else { retry.clear(); connectionFailures.clear(); incompatible.clear(); idleWindows=0; idleGap=false; nextScan=now() }
         screenDirty=true; syncNotification(); observer?.invoke()
     }
     fun phoneIsRinging() = ringingPhoneId != null
@@ -267,7 +282,7 @@ class TrackerService : Service() {
             if (on != bluetoothWasOn) {
                 log("Bluetooth state changed: ${if (on) "ON" else "OFF"}")
                 stopScan("Bluetooth state changed"); closeAll("Bluetooth state changed"); seen.clear()
-                retry.clear(); recoveryProbe=on; nextScan = now()+4000; bluetoothWasOn=on; screenDirty=true
+                retry.clear(); connectionFailures.clear(); idleWindows=0; idleGap=false; recoveryProbe=on; nextScan = now()+4000; bluetoothWasOn=on; screenDirty=true
                 if(on) message("Bluetooth restored; restarting discovery after adapter settles")
             }
             if (paused || missing().isNotEmpty() || !on || !locationOn()) {
@@ -276,7 +291,7 @@ class TrackerService : Service() {
             } else {
                 val wantsScan = enrolling || tags.keys.any { it !in sessions && it !in incompatible }
                 if (!wantsScan && scan != null) {
-                    stopScan("no missing trackers awaiting discovery"); recoveryProbe=false
+                    stopScan("no missing trackers awaiting discovery"); recoveryProbe=false; idleWindows=0; idleGap=false
                 }
                 if (scan != null && now()-scanProgressAt >= 10_000) {
                     scanProgressAt=now()
@@ -292,7 +307,13 @@ class TrackerService : Service() {
                         message("No advertisements after Bluetooth restart; restarting scan automatically")
                     }
                 }
-                if (scan != null && now()-scanStart >= 90_000) stopScan("scan window complete; will retry if needed")
+                if (scan != null && now()-scanStart >= 90_000) {
+                    idleWindows=if(matchedSaved) 0 else (idleWindows+1).coerceAtMost(4)
+                    stopScan("scan window complete; will retry if needed")
+                    val gap=ReconnectPolicy.scanGapMs(observer==null && !enrolling,idleWindows)
+                    nextScan=now()+gap; idleGap=true
+                    log("Next discovery window in ${gap/1000}s (empty windows=$idleWindows)")
+                }
                 if (wantsScan && scan == null && now()>=nextScan && now()-lastScanStart>=8000) startScan()
                 if (sessions.values.none { !it.ready }) {
                     val candidate = tags.values.firstOrNull { t ->
@@ -314,7 +335,8 @@ class TrackerService : Service() {
                 screenDirty=false; lastRender=now(); observer?.invoke()
             }
             syncNotification()
-            main.postDelayed(this,1000)
+            val stable=scan==null && (paused || tags.isEmpty() || tags.keys.all { sessions[it]?.ready==true || it in incompatible })
+            main.postDelayed(this,if(observer==null && stable) 5000L else if(observer==null) 2000L else 1000L)
         }
     }
     private fun startScan() {
@@ -327,9 +349,11 @@ class TrackerService : Service() {
                 override fun onScanFailed(code: Int) { main.post { if (scan === this) { stopScan("scan failed $code"); nextScan=now()+20_000; message("Scan failed ($code), retrying") } } }
             }
             scan=callback; scanner=le; scanStart=now(); scanProgressAt=scanStart; lastScanStart=scanStart; callbacks=0
+            matchedSaved=false; idleGap=false
+            val mode=if(observer!=null || enrolling) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_BALANCED
             le.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(service)).build()),
-                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).setLegacy(true).setReportDelay(0).build(),callback)
-            log("FFE0 scan started (90s window; recovery probe=$recoveryProbe)"); screenDirty=true
+                ScanSettings.Builder().setScanMode(mode).setLegacy(true).setReportDelay(0).build(),callback)
+            log("FFE0 scan started (90s window; mode=${if(mode==ScanSettings.SCAN_MODE_LOW_LATENCY) "fast" else "balanced"}; recovery probe=$recoveryProbe)"); screenDirty=true
         } catch (e: Exception) { stopScan("startScan error: ${e.message}"); nextScan=now()+20_000 }
     }
     fun stopScan(reason: String) {
@@ -362,6 +386,7 @@ class TrackerService : Service() {
             log("Detected $name ID=$id address=${r.device.address} RSSI=${r.rssi}")
         }
         if (t != null) {
+            matchedSaved=true; idleWindows=0
             val update = t.address != r.device.address || System.currentTimeMillis()-t.lastSeen>30_000
             t.address=r.device.address; t.lastSeen=System.currentTimeMillis()
             if (update) saveTags()
@@ -378,7 +403,16 @@ class TrackerService : Service() {
         try { g?.disconnect() } catch (_:Exception) {}
         try { g?.close() } catch (_:Exception) {}
         seen.remove(s.tag.id) // require a fresh advertisement before reconnecting
-        retry[s.tag.id]=now()+5000
+        val intentional=reason in setOf("paused","forgotten","service stopped","Bluetooth state changed","Bluetooth unavailable","not compatible")
+        if(intentional) {
+            retry.remove(s.tag.id); connectionFailures.remove(s.tag.id)
+        } else {
+            val count=if(s.ready) 1 else ((connectionFailures[s.tag.id] ?: 0)+1).coerceAtMost(5)
+            connectionFailures[s.tag.id]=count
+            val delay=ReconnectPolicy.connectionDelayMs(count)
+            retry[s.tag.id]=now()+delay
+            log("${s.tag.name}: retry after ${delay/1000}s (failures=$count)")
+        }
         if (s.ready) { s.tag.lastSeen=System.currentTimeMillis(); saveTags() }
         log("${s.tag.name}: GATT closed ($reason)"); screenDirty=true
     }
@@ -420,7 +454,7 @@ class TrackerService : Service() {
                         nt==null || nt.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY==0) {
                         incompatible.add(t.id); close(s,"not compatible"); message("${t.name}: unsupported services"); return@post
                     }
-                    finish(s); s.ready=true; s.nextRssi=now()+5000; t.lastSeen=System.currentTimeMillis(); saveTags()
+                    finish(s); s.ready=true; connectionFailures.remove(t.id); retry.remove(t.id); s.nextRssi=now()+5000; t.lastSeen=System.currentTimeMillis(); saveTags()
                     message("${t.name} connected"); enableListener(s,g,nt)
                 } }
                 override fun onDescriptorWrite(g:BluetoothGatt,d:BluetoothGattDescriptor,st:Int) { main.post {

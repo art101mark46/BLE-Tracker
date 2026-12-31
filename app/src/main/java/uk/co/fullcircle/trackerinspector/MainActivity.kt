@@ -105,6 +105,14 @@ class MainActivity : Activity() {
             render()
         }
         root.addView(add); root.addView(pause)
+        root.addView(CheckBox(this).apply {
+            text="Resume monitoring after phone restart"
+            setTextColor(secondary)
+            isChecked=getSharedPreferences("saved_trackers_v1",MODE_PRIVATE).getBoolean("resumeAfterBoot",false)
+            setOnCheckedChangeListener { _, selected ->
+                getSharedPreferences("saved_trackers_v1",MODE_PRIVATE).edit().putBoolean("resumeAfterBoot",selected).apply()
+            }
+        })
         setContentView(root)
         render()
     }
