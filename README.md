@@ -1,20 +1,25 @@
 # BLE-Tracker
 
-Clean Android Bluetooth LE diagnostics for the GIF8612/OB tracker.
+A privacy-first Android key and item finder for compatible GIF-family Bluetooth Low Energy tags, tested with the GIF8612/OB.
 
-## Current prototype: Tracker Inspector 0.1.0
-- Scans BLE advertisements and shows name, current address, RSSI and advertised service UUIDs.
-- Connects to a selected device and lists discovered GATT services, characteristics and properties.
-- Offers a read-only Battery Service (180F/2A19) read when supported.
-- Sends no characteristic writes or undocumented commands.
-- Contains no advertising/analytics SDKs and requests no internet permission.
+## Features (v0.9.0)
 
-The tracker has previously appeared with a resolvable private address (RPA), so its displayed Bluetooth address may change and must not be treated as a stable identity.
+- Save and name multiple trackers, choose icons and reorder the dashboard.
+- Ring and stop a tracker; press its physical button to find your phone using a configurable alarm.
+- Automatic reconnection, background monitoring with a visible notification, optional restart recovery.
+- Find Nearby uses relative Bluetooth signal strength and optional proximity pulses with a selectable system notification sound.
+- Optional separation and low-battery notifications, light/dark/system appearance and compact cards.
+- Local JSON backup and restore of saved tracker identities, names, order and settings. Restore replaces the current list only after confirmation. Sound references may need reselecting on a different phone; battery and connection status are read afresh.
+- No Internet permission, advertising SDKs, analytics, GPS fixes, accounts or cloud service. Android's BLE permissions and Location switch may still be required for discovery. System file pickers can offer storage providers; choose local storage for an offline backup.
 
-## Build
-Open this repository in Android Studio (JDK 17+, Android SDK 35), sync Gradle, then select **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
+## Compatible devices
 
-A GitHub Actions workflow builds a debug APK on pushes to `main` and via manual workflow dispatch. Download it from the workflow run's Artifacts section.
+The GIF8612/OB advertises service FFE0. The app verifies the expected GATT alert and notification characteristics before use. A candidate identifier comes from the first six bytes of the eleven-byte manufacturer payload (company 0x0105); otherwise the address is used. Neither is authenticated, and address fallback cannot follow rotated addresses. Multiple phones cannot connect to the tested tracker at once. Signal strength is not exact distance, direction or geographic location.
 
-## Next
-Use the diagnostic output to establish the exact GATT characteristics and their properties. Only then should we consider carefully controlled protocol experiments.
+## Install and build
+
+Download the APK from [GitHub Releases](https://github.com/art101mark46/BLE-Tracker/releases). Current builds are debug APKs; Android may require uninstalling an earlier build if the signing keys differ. Export a backup before uninstalling.
+
+Open in Android Studio (JDK 17, Android SDK 35) or run `gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug` using Gradle 8.9. The GitHub Actions workflow builds and tests on main, and attaches the APK when a version tag is pushed.
+
+See [hardware test plan](docs/tracker-testing.md). Stable release signing and alternative distribution are planned for v1.0.

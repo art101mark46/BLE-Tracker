@@ -1,9 +1,30 @@
-# v0.4.0 tracker dashboard test plan
+# BLE-Tracker v0.9 hardware acceptance checklist
 
-- Add a GIF-family tracker, give it a name, and verify its alert/stop toggle and physical button events.
-- Turn Bluetooth off for 10 seconds, then on; leave the application visible. Expect automatic rediscovery, connection, listener registration, battery read, and signal updates. Allow multiple 90-second scan windows, since advertising is intermittent.
-- Repeat by carrying the tag out of radio range and returning. Close and reopen the app; confirm the saved name remains.
-- Add a second tag. Verify IDs differ and each alert and button event belongs to the selected device. If IDs collide or the advertised identity changes, do not rely on automatic matching; collect logs for investigation.
-- Forget one tag; ensure it no longer reconnects. Pause/resume if needed.
+Use a real GIF8612/OB tag and an Android 14 phone first. Repeat on other Android versions and multiple tags when available.
 
-Identity uses the candidate six-byte manufacturer-data field (company 0x0105, eleven-byte payload) for observed GIF-family tags. The manufacturer field is unverified across device resets and multiple units; address fallback cannot follow rotated addresses. Names are local aliases. Neither identifier is authenticated. Scan/reconnect is foreground-only for this release. Phone-finder audio and background operation are future work; no network permission is added. Alert state is based on the last locally accepted command, not remote confirmation.
+## Regression
+
+- Add a tag, name it, select icon, check battery, ring/stop, and press its physical button. Confirm phone finder alarm, vibration, stop controls and selected sound.
+- Rotate, lock the screen, background the app and reopen. Check connection and phone finder.
+- Turn Bluetooth off for 10 seconds, turn it on, and wait for reconnect without tapping Pause. Allow several 90-second scan windows for intermittent advertisements.
+- Walk out of radio range and return. Verify reconnect and optional delayed separation warning.
+- Test pause/resume, permission denial, low battery if available, and opt-in reboot recovery.
+- Add a second tag, verify identities differ and ring/button events go to the correct tracker. Confirm each reconnects independently; forget one and verify it stays forgotten.
+- Leave monitoring enabled for several hours, compare Android battery usage to baseline, and note any unexpected disconnects.
+
+## Range-finder audio
+
+- Settings > Range finder sound > Choose sound. Select a short notification sound and preview.
+- Open Find Nearby, enable Proximity sound, move closer/further. Pulses should accelerate with stronger signal, remain silent without fresh signal, and stop when leaving or backgrounding the dialog.
+- Test phone finder during proximity audio; phone alarm should take priority. Choose built-in beep to restore the original sound. Verify selection survives restart.
+
+## Backup / restore
+
+- Save two trackers, change icons, names, order, sound and appearance. Export to Downloads via Settings > Backup & restore.
+- Open the exported file and verify it contains settings, not diagnostics or live battery/connection state. Keep it private: it contains tracker identifiers.
+- Change some names/settings, restore, cancel once (nothing changes), then confirm. Verify settings and order return, connections recover from fresh advertisements, and ringtone selections work.
+- Attempt to restore invalid JSON or unsupported version; existing trackers must remain unchanged. Export again with zero trackers and restore only if intentionally clearing the list.
+- On another phone, disconnect the first phone before testing discovery; sound references may require reselection.
+- Check launcher icon and settings in both themes.
+
+The local JVM tests cover candidate identity, freshness, retry timing, presentation, proximity pulse timing and backup validation. They do not replace physical Bluetooth or Android UI testing.

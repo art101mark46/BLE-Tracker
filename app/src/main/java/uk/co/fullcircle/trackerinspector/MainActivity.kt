@@ -30,6 +30,8 @@ class MainActivity : Activity() {
     private var bound = false
     private var permissionPending = false
     private var pendingSoundTag: String? = null
+    private var pendingExport: String? = null
+    private var pendingImport: TrackerBackup.Data? = null
     private val main = Handler(Looper.getMainLooper())
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.UK)
     private lateinit var cards: LinearLayout
@@ -62,6 +64,7 @@ class MainActivity : Activity() {
             engine?.observer={ render() }
             applySelection()
             renderPage()
+            offerImport()
         }
         override fun onServiceDisconnected(name: ComponentName) { engine=null; if(page=="dashboard") render() }
     }
@@ -87,6 +90,7 @@ class MainActivity : Activity() {
         super.onCreate(state)
         window.statusBarColor=bg; window.navigationBarColor=bg
         pendingSoundTag=state?.getString("soundTag")
+        pendingExport=state?.getString("backupExport")
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
@@ -275,6 +279,7 @@ class MainActivity : Activity() {
     private fun pickedIcon(picker:Spinner)=TrackerPresentation.icons.getOrElse(picker.selectedItemPosition){TrackerPresentation.icons.first()}.id
 
     private fun showPage(target:String) {
+        if(page=="settings") engine?.stopFinding()
         page=target; renderPage(); scroller.scrollTo(0,0)
     }
     private fun goBack() { showPage(if(page in listOf("order","diagnostics")) "settings" else "dashboard") }
@@ -331,9 +336,29 @@ class MainActivity : Activity() {
             addView(button("Arrange trackers",false) { showPage("order") })
         }
         card().apply {
+            addView(label("Range finder sound",19,ink,true))
+            val uri=uiPrefs.getString("rangeSound",null)
+            val title=if(uri==null) "Built-in beep" else try {
+                RingtoneManager.getRingtone(this@MainActivity,Uri.parse(uri))?.getTitle(this@MainActivity) ?: "Selected sound"
+            } catch(_:Exception) { "Selected sound" }
+            addView(label(title,15,secondary))
+            addView(button("Choose sound",false) { chooseRangeSound() })
+            addView(button("Preview",false) { engine?.previewRangeSound() }.apply { isEnabled=engine!=null })
+            addView(button("Use built-in beep",false) {
+                engine?.setRangeSound(null); uiPrefs.edit().remove("rangeSound").apply(); renderSettings()
+            }.apply { isEnabled=uri!=null })
+            addView(label("Choose a short notification sound. It pulses faster as the signal grows stronger.",13,secondary))
+        }
+        card().apply {
+            addView(label("Backup & restore",19,ink,true))
+            addView(label("Save your tracker names, order, icons and preferences to a JSON file. No connection history or logs.",13,secondary))
+            addView(button("Export backup",false) { exportBackup() }.apply { isEnabled=engine!=null })
+            addView(button("Restore backup",false) { openBackup() }.apply { isEnabled=engine!=null })
+        }
+        card().apply {
             addView(label("Help & diagnostics",19,ink,true))
             addView(button("View diagnostics",false) { showPage("diagnostics") })
-            addView(label("BLE-Tracker 0.8.0",14,secondary))
+            addView(label("BLE-Tracker 0.9.0",14,secondary))
             addView(label("Local Bluetooth only · no network permission",13,secondary))
         }
     }
@@ -401,9 +426,10 @@ class MainActivity : Activity() {
         panel.addView(nearbyTrend)
         panel.addView(label("Signal strength is relative, not an exact distance. Move slowly and compare the readings.",13,secondary))
         panel.addView(CheckBox(this).apply {
-            text="Proximity beeps"
+            text="Proximity sound"
             setOnCheckedChangeListener { _,checked -> e.setProximityBeeps(checked) }
         })
+        panel.addView(label("Change the proximity sound in Settings.",13,secondary))
         nearbyAlert=button("Alert · ring tracker") { e.sessions[t.id]?.let { e.writeAlert(it) }; updateNearby() }
         panel.addView(nearbyAlert)
         nearbyStopPhone=button("Stop phone sound",false) { e.stopPhoneSound(); updateNearby() }
@@ -515,12 +541,108 @@ class MainActivity : Activity() {
             }.setNegativeButton("Close",null).show()
     }
 
+    private fun chooseRangeSound() {
+        engine?.stopFinding()
+        try {
+            startActivityForResult(Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE,RingtoneManager.TYPE_NOTIFICATION)
+                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT,true)
+                putExtra(RingtoneManager.EXTRA_RINGTONE_DEFAULT_URI,RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
+                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT,false)
+                putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI,uiPrefs.getString("rangeSound",null)?.let { Uri.parse(it) })
+            },32)
+        } catch(_:Exception) { toast("Sound picker unavailable") }
+    }
+    private fun toast(message:String) = Toast.makeText(this,message,Toast.LENGTH_LONG).show()
+    private fun exportBackup() {
+        val e=engine ?: return
+        try {
+            val snapshot=TrackerBackup.Data(e.tags.values.map { it.copy() },appearance,compact,
+                getSharedPreferences("saved_trackers_v1",MODE_PRIVATE).getBoolean("resumeAfterBoot",false),uiPrefs.getString("rangeSound",null))
+            pendingExport=TrackerBackup.encode(snapshot)
+            require(pendingExport!!.toByteArray(Charsets.UTF_8).size<=TrackerBackup.MAX_BYTES)
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type="application/json"
+                putExtra(Intent.EXTRA_TITLE,"BLE-Tracker-backup.json")
+            },33)
+        } catch(_:Exception) { pendingExport=null; toast("Could not create backup") }
+    }
+    private fun openBackup() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type="*/*"
+            },34)
+        } catch(_:Exception) { toast("File picker unavailable") }
+    }
+    private fun writeBackup(uri:Uri, snapshot:String) {
+        Thread {
+            val result=try {
+                contentResolver.openOutputStream(uri,"wt")?.use { it.write(snapshot.toByteArray(Charsets.UTF_8)) }
+                    ?: error("File unavailable")
+                "Backup saved"
+            } catch(_:Exception) { "Could not save backup" }
+            runOnUiThread { if(!isDestroyed) toast(result) }
+        }.start()
+    }
+    private fun readBackup(uri:Uri) {
+        Thread {
+            try {
+                val raw=contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer=ByteArray(4096); val output=java.io.ByteArrayOutputStream()
+                    while(true) {
+                        val count=input.read(buffer)
+                        if(count<0) break
+                        require(output.size()+count<=TrackerBackup.MAX_BYTES) { "Backup is too large" }
+                        output.write(buffer,0,count)
+                    }
+                    output.toString("UTF-8")
+                } ?: error("File unavailable")
+                val data=TrackerBackup.decode(raw)
+                runOnUiThread { if(!isDestroyed) { pendingImport=data; offerImport() } }
+            } catch(_:Exception) { runOnUiThread { if(!isDestroyed) toast("Invalid or unreadable backup. Nothing changed.") } }
+        }.start()
+    }
+    private fun offerImport() {
+        if(engine==null || isDestroyed || isFinishing) return
+        val data=pendingImport ?: return
+        pendingImport=null
+        AlertDialog.Builder(this).setTitle("Restore backup?")
+            .setMessage("Replace your saved trackers and preferences with "+data.tags.size+" trackers from this backup? Existing connections will restart. Sound choices may need selecting again on a different phone.")
+            .setPositiveButton("Restore") { _,_ ->
+                val e=engine
+                if(e==null) { toast("Monitoring unavailable. Try restoring again."); return@setPositiveButton }
+                e.restoreBackup(data)
+                e.setRangeSound(data.rangeSound)
+                uiPrefs.edit().putString("appearance",data.appearance).putBoolean("compact",data.compact).apply()
+                toast("Backup restored"); recreate()
+            }.setNegativeButton("Cancel",null).show()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("soundTag",pendingSoundTag); outState.putString("page",page); super.onSaveInstanceState(outState)
+        outState.putString("backupExport",pendingExport); outState.putString("soundTag",pendingSoundTag); outState.putString("page",page); super.onSaveInstanceState(outState)
     }
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode==33) {
+            val snapshot=pendingExport; pendingExport=null
+            if(resultCode==RESULT_OK && snapshot!=null) data?.data?.let { writeBackup(it,snapshot) }
+            return
+        }
+        if(requestCode==34) {
+            if(resultCode==RESULT_OK) data?.data?.let { readBackup(it) }
+            return
+        }
+        if(requestCode==32) {
+            if(resultCode==RESULT_OK) {
+                val uri=if(Build.VERSION.SDK_INT>=33) data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI,Uri::class.java)
+                    else data?.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+                engine?.setRangeSound(uri?.toString())
+                uiPrefs.edit().putString("rangeSound",uri?.toString()).apply()
+                renderPage()
+            }
+            return
+        }
         if(requestCode!=31) return
         val id=pendingSoundTag ?: return
         pendingSoundTag=null

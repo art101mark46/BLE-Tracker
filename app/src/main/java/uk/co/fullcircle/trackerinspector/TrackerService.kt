@@ -161,6 +161,18 @@ class TrackerService : Service() {
         prefs.edit().putString("tags", arr.toString()).apply()
     }
 
+    internal fun restoreBackup(data:TrackerBackup.Data) {
+        enrolling=false; stopFinding(); stopPhoneSound(); stopScan("backup restore")
+        closeAll("backup restore")
+        tags.keys.toList().forEach { clearTagNotices(it) }
+        tags.clear(); seen.clear(); retry.clear(); connectionFailures.clear(); incompatible.clear()
+        data.tags.forEach { tags[it.id]=it }
+        prefs.edit().putBoolean("resumeAfterBoot",data.resumeAfterBoot).apply()
+        saveTags(); idleWindows=0; idleGap=false; nextScan=now()
+        message("Restored "+tags.size+" trackers; waiting for fresh advertisements")
+        syncNotification(); observer?.invoke()
+    }
+
     fun moveTracker(id:String,direction:Int) {
         val order=TrackerPresentation.move(tags.keys.toList(),id,direction)
         if(order==tags.keys.toList()) return
@@ -188,7 +200,7 @@ class TrackerService : Service() {
         super.onCreate()
         loadTags()
         paused=prefs.getBoolean("paused",false)
-        log("BLE-Tracker v0.8.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
+        log("BLE-Tracker v0.9.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
         try {
             val filter=IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             if(Build.VERSION.SDK_INT>=33) registerReceiver(bluetoothReceiver,filter,Context.RECEIVER_EXPORTED)
@@ -261,7 +273,7 @@ class TrackerService : Service() {
     fun phoneIsRinging() = ringingPhoneId != null
     fun preview(t: Tag) { playPhoneSound(t,true) }
     private fun playPhoneSound(t: Tag, preview: Boolean) {
-        stopPhoneSound()
+        stopRangeAudio(); stopPhoneSound()
         if (!preview) ringingPhoneId=t.id
         try {
             val uri=t.soundUri?.let { Uri.parse(it) } ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
@@ -301,6 +313,47 @@ class TrackerService : Service() {
     private var findingId: String? = null
     private var proximityBeeps=false
     private var proximityTone: ToneGenerator? = null
+    private var rangeRingtone: Ringtone? = null
+    private var rangeUri: String? = null
+    private val stopRangePulse=Runnable { try { rangeRingtone?.stop() } catch (_:Exception) {} }
+    private fun stopRangeAudio() {
+        main.removeCallbacks(stopRangePulse)
+        try { rangeRingtone?.stop() } catch (_:Exception) {}
+        rangeRingtone=null; rangeUri=null
+        try { proximityTone?.release() } catch (_:Exception) {}
+        proximityTone=null
+    }
+    fun rangeSound():String? = getSharedPreferences("ui_preferences",MODE_PRIVATE).getString("rangeSound",null)
+    fun setRangeSound(uri:String?) {
+        stopRangeAudio()
+        getSharedPreferences("ui_preferences",MODE_PRIVATE).edit().putString("rangeSound",uri).apply()
+    }
+    fun previewRangeSound() {
+        if(!phoneIsRinging() && ringtone==null) try { playRangePulse(350) } catch(e:Exception) { log("Range sound preview failed: "+e.message) }
+    }
+    private fun playRangePulse(duration:Long) {
+        val uri=rangeSound()
+        if(uri!=null) {
+            try {
+                if(rangeUri!=uri || rangeRingtone==null) {
+                    stopRangeAudio()
+                    rangeRingtone=RingtoneManager.getRingtone(this,Uri.parse(uri))
+                    rangeRingtone?.audioAttributes=AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                    if(Build.VERSION.SDK_INT>=28) rangeRingtone?.isLooping=false
+                    rangeUri=uri
+                }
+                val sound=rangeRingtone
+                if(sound!=null) {
+                    main.removeCallbacks(stopRangePulse); sound.stop(); sound.play()
+                    main.postDelayed(stopRangePulse,duration)
+                    return
+                }
+            } catch(e:Exception) { log("Range sound unavailable; using built-in beep") }
+        }
+        if(proximityTone==null) proximityTone=ToneGenerator(AudioManager.STREAM_MUSIC,55)
+        proximityTone?.startTone(ToneGenerator.TONE_PROP_BEEP,80)
+    }
     private val separationSince=mutableMapOf<String,Long>()
     private val separationNotified=mutableSetOf<String>()
     private val beepTick=object:Runnable {
@@ -311,8 +364,7 @@ class TrackerService : Service() {
             val reading=s?.smoothedRssi
             if(s?.ready==true && reading!=null && now()-s.lastRssiAt<=4000 && !phoneIsRinging() && ringtone==null) {
                 try {
-                    if(proximityTone==null) proximityTone=ToneGenerator(AudioManager.STREAM_MUSIC,55)
-                    proximityTone?.startTone(ToneGenerator.TONE_PROP_BEEP,80)
+                    playRangePulse(ProximityPolicy.pulseDuration(reading))
                 } catch(e:Exception) { log("Proximity tone error: ${e.message}"); setProximityBeeps(false); return }
             }
             main.postDelayed(this,ProximityPolicy.beepInterval(reading))
@@ -330,7 +382,7 @@ class TrackerService : Service() {
         proximityBeeps=value && findingId!=null && observer!=null
         main.removeCallbacks(beepTick)
         if(proximityBeeps) main.post(beepTick)
-        else { try { proximityTone?.release() } catch (_:Exception) {}; proximityTone=null }
+        else stopRangeAudio()
     }
     fun stopFinding() {
         findingId?.let { sessions[it]?.nextRssi=now()+12_000 }
@@ -430,7 +482,7 @@ class TrackerService : Service() {
                 if (sessions.values.none { !it.ready }) {
                     val candidate = tags.values.firstOrNull { t ->
                         t.id !in sessions && t.id !in incompatible && now() >= (retry[t.id] ?: 0L) &&
-                            seen[t.id]?.let { now()-it.time <= 25_000 && it.name == t.advertisedName } == true
+                            seen[t.id]?.let { TrackerIdentity.fresh(now()-it.time,it.name,t.advertisedName) } == true
                     }
                     if (candidate != null) seen[candidate.id]?.let { connect(candidate,it) }
                 }
@@ -485,10 +537,8 @@ class TrackerService : Service() {
         val name = rec.deviceName ?: return
         // Only enroll the tested tracker family. The manufacturer prefix is a candidate
         // stable identifier, not authenticated; do not match by display name alone.
-        if (!name.startsWith("GIF") || rec.serviceUuids?.any { it.uuid == service } != true || !r.isConnectable) return
-        val payload = rec.getManufacturerSpecificData(0x0105)
-        val id = if (payload != null && payload.size == 11) "gif:0105:${hex(payload.copyOfRange(0,6))}"
-            else "address:${r.device.address}"
+        val id = TrackerIdentity.candidate(name,rec.serviceUuids?.any { it.uuid==service }==true,
+            r.isConnectable,rec.getManufacturerSpecificData(0x0105),r.device.address) ?: return
         val old = seen[id]
         if (old != null && old.name != name) {
             log("Identity conflict for $id; ignoring different advertised name")
@@ -519,7 +569,7 @@ class TrackerService : Service() {
         try { g?.disconnect() } catch (_:Exception) {}
         try { g?.close() } catch (_:Exception) {}
         seen.remove(s.tag.id) // require a fresh advertisement before reconnecting
-        val intentional=reason in setOf("paused","forgotten","service stopped","Bluetooth state changed","Bluetooth unavailable","not compatible")
+        val intentional=reason in setOf("paused","forgotten","service stopped","Bluetooth state changed","Bluetooth unavailable","not compatible","backup restore")
         if(intentional) {
             retry.remove(s.tag.id); connectionFailures.remove(s.tag.id)
         } else {

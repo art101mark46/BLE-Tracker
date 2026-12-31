@@ -13,7 +13,7 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application android:theme="@android:style/Theme.Material.Light.NoActionBar"
-        android:label="BLE-Tracker" android:usesCleartextTraffic="false">
+        android:label="BLE-Tracker" android:icon="@drawable/ic_launcher" android:allowBackup="false" android:usesCleartextTraffic="false">
         <service android:name=".TrackerService" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <receiver android:name=".BootReceiver" android:exported="false">
             <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /></intent-filter>

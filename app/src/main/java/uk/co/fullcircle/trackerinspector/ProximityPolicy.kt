@@ -17,5 +17,6 @@ internal object ProximityPolicy {
         previous-current>=1.5 -> "Colder · signal decreasing"
         else -> "Signal steady"
     }
+    fun pulseDuration(value:Double?):Long = (beepInterval(value)-80L).coerceIn(120L,350L)
     fun beepInterval(value:Double?):Long = if(value==null) 1500L else (1500L-strength(value)*12L).coerceIn(300L,1500L)
 }
