@@ -28,6 +28,10 @@ class MainActivity : Activity() {
     private val batteryService = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
     private val batteryCharacteristic = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
     private val customService = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
+    private val alertService = UUID.fromString("00001802-0000-1000-8000-00805f9b34fb")
+    private val alertCharacteristic = UUID.fromString("00002a06-0000-1000-8000-00805f9b34fb")
+    private val customCharacteristic = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
+    private val cccdUuid = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private val targetName = "GIF8612/OB"
     private val handler = Handler(Looper.getMainLooper())
     private val logLines = ArrayDeque<String>()
@@ -48,7 +52,11 @@ class MainActivity : Activity() {
     private var readBusy = false
     private var readTimeout: Runnable? = null
     private var connectionTimeout: Runnable? = null
-    private var connectingName = ""
+    private var connecting = false
+    private var pendingAlert: Int? = null
+    private var pendingSubscription: Pair<BluetoothGattCharacteristic, Boolean>? = null
+    private var subscribed = false
+    private var subscriptionButton: Button? = null
     private val scanDuration = 30_000L
 
     private fun log(message: String) {
@@ -102,7 +110,7 @@ class MainActivity : Activity() {
             }
             insets
         }
-        status = TextView(this).apply { text = "Ready. BLE-Tracker diagnostics v0.3.1"; textSize = 16f }
+        status = TextView(this).apply { text = "Ready. BLE-Tracker diagnostics v0.3.2"; textSize = 16f }
         scanButton = Button(this).apply { text = "Scan all BLE devices (30s)"; setOnClickListener { requestScan(false) } }
         targetButton = Button(this).apply { text = "Scan for FFE0 tracker (30s)"; setOnClickListener { requestScan(true) } }
         stopButton = Button(this).apply {
@@ -123,7 +131,7 @@ class MainActivity : Activity() {
         root.addView(logButton)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
-        log("BLE-Tracker diagnostics v0.3.1; local session log, no GPS or internet")
+        log("BLE-Tracker diagnostics v0.3.2; local session log, no GPS or internet")
         logEnvironment()
     }
 
@@ -155,7 +163,7 @@ class MainActivity : Activity() {
     }
 
     private fun requestScan(filtered: Boolean) {
-        if (activeCallback != null || pendingFiltered != null) return
+        if (activeCallback != null || pendingFiltered != null || connecting) return
         log("Scan requested: ${if (filtered) "FFE0 service filter" else "all BLE devices"}")
         logEnvironment()
         val required = mutableListOf<String>()
@@ -205,8 +213,8 @@ class MainActivity : Activity() {
     }
 
     private fun setScanning(value: Boolean) {
-        scanButton.isEnabled = !value
-        targetButton.isEnabled = !value
+        scanButton.isEnabled = !value && !connecting
+        targetButton.isEnabled = !value && !connecting
     }
 
     private fun startScan(filtered: Boolean) {
@@ -344,6 +352,13 @@ class MainActivity : Activity() {
         readTimeout?.let { handler.removeCallbacks(it) }
         readTimeout = null
         readBusy = false
+        pendingAlert = null
+        pendingSubscription = null
+        subscribed = false
+        subscriptionButton = null
+        connecting = false
+        rows.values.forEach { it.isEnabled = true }
+        setScanning(activeCallback != null)
         val previous = gatt
         gatt = null
         if (previous != null) {
@@ -354,9 +369,15 @@ class MainActivity : Activity() {
     }
 
     private fun connect(device: BluetoothDevice, name: String, rssi: Int) {
+        if (connecting || gatt != null) {
+            log("Ignored device selection while GATT is active")
+            return
+        }
         stopScan("Scan stopped for connection")
         closeGatt()
-        connectingName = name
+        connecting = true
+        rows.values.forEach { it.isEnabled = false }
+        setScanning(false)
         report("Connecting to $name (RSSI $rssi dBm)…")
         try {
             val session = device.connectGatt(this, false, object : BluetoothGattCallback() {
@@ -388,8 +409,41 @@ class MainActivity : Activity() {
                             report("Service discovery failed (status $statusCode).")
                             return@post
                         }
+                        connecting = false
+                        setScanning(false)
                         results.removeAllViews()
-                        report("Connected: $name. ${g.services.size} services. Read-only diagnostics.")
+                        rows.clear()
+                        report("Connected: $name. ${g.services.size} services.")
+                        if (name == targetName) {
+                            val alert = g.getService(alertService)?.getCharacteristic(alertCharacteristic)
+                            if (alert != null && alert.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) {
+                                results.addView(Button(this@MainActivity).apply {
+                                    text = "Find tracker — high alert"
+                                    setOnClickListener { writeAlert(g, alert, 2) }
+                                })
+                                results.addView(Button(this@MainActivity).apply {
+                                    text = "Mild alert"
+                                    setOnClickListener { writeAlert(g, alert, 1) }
+                                })
+                                results.addView(Button(this@MainActivity).apply {
+                                    text = "Stop tracker alert"
+                                    setOnClickListener { writeAlert(g, alert, 0) }
+                                })
+                            }
+                            val custom = g.getService(customService)?.getCharacteristic(customCharacteristic)
+                            if (custom != null && custom.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) {
+                                val button = Button(this@MainActivity).apply {
+                                    text = "Listen for tracker button (FFE1)"
+                                    setOnClickListener { subscribe(g, custom, !subscribed) }
+                                }
+                                subscriptionButton = button
+                                results.addView(button)
+                                if (custom.getDescriptor(cccdUuid) == null) {
+                                    button.isEnabled = false
+                                    log("FFE1 has no CCCD; cannot subscribe")
+                                }
+                            }
+                        }
                         g.services.forEach { service ->
                             log("Service ${service.uuid}")
                             results.addView(TextView(this@MainActivity).apply {
@@ -398,6 +452,7 @@ class MainActivity : Activity() {
                             service.characteristics.forEach { ch ->
                                 val props = properties(ch)
                                 log("  ${ch.uuid}: $props")
+                                ch.descriptors.forEach { descriptor -> log("    Descriptor ${descriptor.uuid}") }
                                 results.addView(TextView(this@MainActivity).apply {
                                     text = "${ch.uuid}\n$props"
                                     textSize = 12f
@@ -414,6 +469,53 @@ class MainActivity : Activity() {
                     }
                 }
 
+                override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, statusCode: Int) {
+                    handler.post {
+                        if (gatt !== g || ch.uuid != alertCharacteristic) return@post
+                        val level = pendingAlert ?: return@post
+                        pendingAlert = null
+                        finishOperation()
+                        log("Alert write callback: level=$level, status=$statusCode (no remote acknowledgement)")
+                        if (statusCode == BluetoothGatt.GATT_SUCCESS) {
+                            report("Alert level $level sent. Check the physical tracker.")
+                        } else report("Alert write failed (status $statusCode).")
+                    }
+                }
+
+                override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, statusCode: Int) {
+                    handler.post {
+                        if (gatt !== g || descriptor.uuid != cccdUuid) return@post
+                        val request = pendingSubscription ?: return@post
+                        if (descriptor.characteristic !== request.first) return@post
+                        pendingSubscription = null
+                        finishOperation()
+                        log("FFE1 CCCD write: enable=${request.second}, status=$statusCode")
+                        if (statusCode == BluetoothGatt.GATT_SUCCESS) {
+                            subscribed = request.second
+                            // Keep local notifications enabled until the remote unsubscribe succeeds.
+                            if (!subscribed) {
+                                try { g.setCharacteristicNotification(request.first, false) }
+                                catch (e: Exception) { log("Local unsubscribe error: ${e.message}") }
+                            }
+                            subscriptionButton?.text = if (subscribed) "Stop listening (FFE1)" else "Listen for tracker button (FFE1)"
+                            report(if (subscribed) "Listening for FFE1 notifications. Press your tracker button." else "FFE1 listener stopped.")
+                        } else {
+                            try { g.setCharacteristicNotification(request.first, subscribed) }
+                            catch (e: Exception) { log("Local notification rollback error: ${e.message}") }
+                            report("Subscription failed (status $statusCode).")
+                        }
+                    }
+                }
+
+                @Suppress("DEPRECATION")
+                override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+                    handleNotification(g, ch, ch.value?.copyOf() ?: byteArrayOf())
+                }
+
+                override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+                    handleNotification(g, ch, value.copyOf())
+                }
+
                 @Suppress("DEPRECATION")
                 override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, statusCode: Int) {
                     handleRead(g, ch, ch.value?.copyOf() ?: byteArrayOf(), statusCode)
@@ -425,7 +527,7 @@ class MainActivity : Activity() {
             }, BluetoothDevice.TRANSPORT_LE)
             gatt = session
             log("connectGatt returned ${session != null}")
-            if (session == null) { report("Android returned no GATT connection."); return }
+            if (session == null) { closeGatt(); report("Android returned no GATT connection."); return }
             val timeout = Runnable {
                 if (gatt === session) { closeGatt(); report("Connection/service discovery timed out after 25 seconds.") }
             }
@@ -449,10 +551,111 @@ class MainActivity : Activity() {
 
     private fun hex(value: ByteArray) = value.joinToString(" ") { "%02X".format(it.toInt() and 0xff) }
 
+    private fun finishOperation() {
+        readTimeout?.let { handler.removeCallbacks(it) }
+        readTimeout = null
+        readBusy = false
+    }
+
+    private fun operationTimeout(g: BluetoothGatt, label: String) {
+        val timeout = Runnable {
+            if (gatt === g && readBusy) {
+                closeGatt()
+                report("$label timed out; reconnect before retrying.")
+            }
+        }
+        readTimeout = timeout
+        handler.postDelayed(timeout, 10_000L)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun writeAlert(g: BluetoothGatt, ch: BluetoothGattCharacteristic, level: Int) {
+        if (gatt !== g) { report("Not connected. Scan and reconnect."); return }
+        if (readBusy) { report("Another GATT operation is in progress."); return }
+        if (level !in 0..2 || ch.uuid != alertCharacteristic || ch.service.uuid != alertService ||
+            ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE == 0) return
+        try {
+            val payload = byteArrayOf(level.toByte())
+            val writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            pendingAlert = level
+            readBusy = true
+            val accepted = if (Build.VERSION.SDK_INT >= 33) {
+                val code = g.writeCharacteristic(ch, payload, writeType)
+                log("Alert level $level write submitted: Android result=$code, value=${hex(payload)}")
+                code == BluetoothStatusCodes.SUCCESS
+            } else {
+                ch.writeType = writeType
+                ch.value = payload
+                val ok = g.writeCharacteristic(ch)
+                log("Alert level $level write submitted: accepted=$ok, value=${hex(payload)}")
+                ok
+            }
+            if (!accepted) {
+                pendingAlert = null
+                finishOperation()
+                report("Android rejected the alert write.")
+                return
+            }
+            report("Alert level $level submitted. Check the tracker.")
+            operationTimeout(g, "Alert write")
+        } catch (e: Exception) {
+            pendingAlert = null
+            finishOperation()
+            report("Alert write error: ${e.message}")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun subscribe(g: BluetoothGatt, ch: BluetoothGattCharacteristic, enable: Boolean) {
+        if (gatt !== g) { report("Not connected. Scan and reconnect."); return }
+        if (readBusy) { report("Another GATT operation is in progress."); return }
+        val descriptor = ch.getDescriptor(cccdUuid)
+        if (descriptor == null) { report("FFE1 has no notification descriptor."); return }
+        try {
+            if (enable && !g.setCharacteristicNotification(ch, true)) {
+                report("Android could not enable local notifications.")
+                return
+            }
+            val payload = if (enable) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+            pendingSubscription = Pair(ch, enable)
+            readBusy = true
+            val accepted = if (Build.VERSION.SDK_INT >= 33) {
+                val code = g.writeDescriptor(descriptor, payload)
+                log("FFE1 subscribe=$enable: descriptor write result=$code")
+                code == BluetoothStatusCodes.SUCCESS
+            } else {
+                descriptor.value = payload
+                val ok = g.writeDescriptor(descriptor)
+                log("FFE1 subscribe=$enable: descriptor write accepted=$ok")
+                ok
+            }
+            if (!accepted) {
+                pendingSubscription = null
+                finishOperation()
+                g.setCharacteristicNotification(ch, subscribed)
+                report("Android rejected the notification subscription.")
+                return
+            }
+            operationTimeout(g, "Notification subscription")
+        } catch (e: Exception) {
+            pendingSubscription = null
+            finishOperation()
+            try { g.setCharacteristicNotification(ch, subscribed) } catch (_: Exception) {}
+            report("Notification subscription error: ${e.message}")
+        }
+    }
+
+    private fun handleNotification(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+        handler.post {
+            if (gatt !== g || ch.uuid != customCharacteristic) return@post
+            report("FFE1 notification: ${hex(value)}")
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun read(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
         if (gatt !== g) { report("Not connected. Scan and reconnect."); return }
-        if (readBusy) { report("A read is already in progress."); return }
+        if (readBusy) { report("Another GATT operation is in progress."); return }
         try {
             readBusy = g.readCharacteristic(ch)
             log("Read ${ch.uuid}: started=$readBusy")
@@ -474,9 +677,8 @@ class MainActivity : Activity() {
     private fun handleRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray, statusCode: Int) {
         handler.post {
             if (gatt !== g) return@post
-            readTimeout?.let { handler.removeCallbacks(it) }
-            readTimeout = null
-            readBusy = false
+            if (pendingAlert != null || pendingSubscription != null) return@post
+            finishOperation()
             log("Read result ${ch.uuid}: status=$statusCode, value=${hex(value)}")
             if (statusCode != BluetoothGatt.GATT_SUCCESS) report("Read failed (status $statusCode).")
             else if (ch.uuid == batteryCharacteristic && value.isNotEmpty()) {
