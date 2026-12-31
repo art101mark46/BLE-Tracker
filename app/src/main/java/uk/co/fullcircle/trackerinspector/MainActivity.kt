@@ -347,7 +347,26 @@ class MainActivity : Activity() {
             addView(button("Use built-in beep",false) {
                 engine?.setRangeSound(null); uiPrefs.edit().remove("rangeSound").apply(); renderSettings()
             }.apply { isEnabled=uri!=null })
-            addView(label("Choose a short notification sound. It pulses faster as the signal grows stronger.",13,secondary))
+            addView(label("Custom sound playback length",14,secondary))
+            val lengths=ProximityPolicy.soundDurations
+            val current=ProximityPolicy.soundDuration(uiPrefs.getInt("rangeSoundMs",ProximityPolicy.DEFAULT_SOUND_MS))
+            addView(Spinner(this@MainActivity).apply {
+                adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,
+                    lengths.map { if(it<1000) "$it ms" else "${it/1000.0} seconds" })
+                setSelection(lengths.indexOf(current))
+                isEnabled=uri!=null
+                onItemSelectedListener=object:AdapterView.OnItemSelectedListener {
+                    override fun onNothingSelected(parent:AdapterView<*>?) {}
+                    override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long) {
+                        val ms=lengths[position]
+                        if(ms!=uiPrefs.getInt("rangeSoundMs",ProximityPolicy.DEFAULT_SOUND_MS)) {
+                            engine?.setRangeDuration(ms); uiPrefs.edit().putInt("rangeSoundMs",ms).apply()
+                        }
+                    }
+                }
+            })
+            addView(button("Stop preview",false) { engine?.stopRangePreview() })
+            addView(label("Custom sounds play for up to the selected length, then pause. The pause gets shorter as you approach the tracker. Preview plays for up to 5 seconds.",13,secondary))
         }
         card().apply {
             addView(label("Backup & restore",19,ink,true))
@@ -358,7 +377,7 @@ class MainActivity : Activity() {
         card().apply {
             addView(label("Help & diagnostics",19,ink,true))
             addView(button("View diagnostics",false) { showPage("diagnostics") })
-            addView(label("BLE-Tracker 0.9.0",14,secondary))
+            addView(label("BLE-Tracker 1.0.0",14,secondary))
             addView(label("Local Bluetooth only · no network permission",13,secondary))
         }
     }
@@ -487,7 +506,7 @@ class MainActivity : Activity() {
         val picker=iconPicker(t.icon)
         val enabled=CheckBox(this).apply { text="Find my phone when tag button is pressed"; isChecked=t.phoneFinder }
         val vibration=CheckBox(this).apply { text="Vibrate phone"; isChecked=t.vibrate }
-        val durationOptions=listOf(15,30,60,120)
+        val durationOptions=ProximityPolicy.alarmDurations
         val separationOptions=listOf(15,30,60,120,300)
         fun timeSpinner(options:List<Int>, current:Int)=Spinner(this).apply {
             adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,options.map { "$it seconds" })
@@ -526,7 +545,7 @@ class MainActivity : Activity() {
         form.addView(button("Preview phone sound",false) {
             e.preview(t.copy(vibrate=vibration.isChecked))
         })
-        form.addView(button("Stop preview",false) { e.stopPhoneSound() })
+        form.addView(button("Stop preview",false) { e.stopPhonePreview() })
         AlertDialog.Builder(this).setTitle("Tracker settings")
             .setMessage("${t.advertisedName} · ID …${t.id.takeLast(8)}").setView(ScrollView(this).apply { addView(form) })
             .setPositiveButton("Save") { _, _ ->
@@ -558,7 +577,7 @@ class MainActivity : Activity() {
         val e=engine ?: return
         try {
             val snapshot=TrackerBackup.Data(e.tags.values.map { it.copy() },appearance,compact,
-                getSharedPreferences("saved_trackers_v1",MODE_PRIVATE).getBoolean("resumeAfterBoot",false),uiPrefs.getString("rangeSound",null))
+                getSharedPreferences("saved_trackers_v1",MODE_PRIVATE).getBoolean("resumeAfterBoot",false),uiPrefs.getString("rangeSound",null),uiPrefs.getInt("rangeSoundMs",ProximityPolicy.DEFAULT_SOUND_MS))
             pendingExport=TrackerBackup.encode(snapshot)
             require(pendingExport!!.toByteArray(Charsets.UTF_8).size<=TrackerBackup.MAX_BYTES)
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -612,7 +631,7 @@ class MainActivity : Activity() {
                 val e=engine
                 if(e==null) { toast("Monitoring unavailable. Try restoring again."); return@setPositiveButton }
                 e.restoreBackup(data)
-                e.setRangeSound(data.rangeSound)
+                e.setRangeSound(data.rangeSound); e.setRangeDuration(data.rangeSoundMs)
                 uiPrefs.edit().putString("appearance",data.appearance).putBoolean("compact",data.compact).apply()
                 toast("Backup restored"); recreate()
             }.setNegativeButton("Cancel",null).show()
@@ -680,7 +699,7 @@ class MainActivity : Activity() {
         if (missing().isEmpty()) startMonitor() else requestAccess()
     }
     override fun onStop() {
-        nearbyDialog?.dismiss(); engine?.stopFinding()
+        nearbyDialog?.dismiss(); engine?.stopFinding(); engine?.stopPhonePreview()
         engine?.observer=null
         if(bound) { unbindService(connection); bound=false }
         engine=null

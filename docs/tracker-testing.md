@@ -1,4 +1,4 @@
-# BLE-Tracker v0.9 hardware acceptance checklist
+# BLE-Tracker v1.0 hardware acceptance checklist
 
 Use a real GIF8612/OB tag and an Android 14 phone first. Repeat on other Android versions and multiple tags when available.
 
@@ -14,8 +14,8 @@ Use a real GIF8612/OB tag and an Android 14 phone first. Repeat on other Android
 
 ## Range-finder audio
 
-- Settings > Range finder sound > Choose sound. Select a short notification sound and preview.
-- Open Find Nearby, enable Proximity sound, move closer/further. Pulses should accelerate with stronger signal, remain silent without fresh signal, and stop when leaving or backgrounding the dialog.
+- Settings > Range finder sound > Choose sound. Select a notification sound, try each playback duration (350 ms, 500 ms, 1 s, 1.5 s and 2 s), and verify preview plays up to 5 seconds or stops early when requested. Test phone-finder preview and the optional 3/5-minute phone alarm durations.
+- Open Find Nearby, enable Proximity sound, move closer/further. Pauses between custom sound pulses should shorten with stronger signal without cutting off the configured playback window; built-in beeps should retain their original cadence, remain silent without fresh signal, and stop when leaving or backgrounding the dialog.
 - Test phone finder during proximity audio; phone alarm should take priority. Choose built-in beep to restore the original sound. Verify selection survives restart.
 
 ## Backup / restore
@@ -28,3 +28,7 @@ Use a real GIF8612/OB tag and an Android 14 phone first. Repeat on other Android
 - Check launcher icon and settings in both themes.
 
 The local JVM tests cover candidate identity, freshness, retry timing, presentation, proximity pulse timing and backup validation. They do not replace physical Bluetooth or Android UI testing.
+
+## Release acceptance
+
+- Export a backup before migrating to a production certificate. Verify a signed APK installs, then test an in-place upgrade signed with the same key. Check the manifest permission audit, SHA-256 checksum and certificate fingerprint in CI. Test Obtainium with a signed stable release; F-Droid submission is separate.

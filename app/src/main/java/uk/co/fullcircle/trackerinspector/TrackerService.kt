@@ -142,7 +142,7 @@ class TrackerService : Service() {
                     o.getString("name"), if (o.isNull("battery")) null else o.optInt("battery").takeIf { it in 0..100 },
                     o.optLong("lastSeen"), o.optBoolean("phoneFinder", false),
                     o.optString("soundUri").takeIf { it.isNotBlank() && it != "null" }, o.optBoolean("vibrate", true),
-                    o.optInt("alarmSeconds",60).coerceIn(15,120), o.optBoolean("separationAlert",false),
+                    ProximityPolicy.alarmDuration(o.optInt("alarmSeconds",60)), o.optBoolean("separationAlert",false),
                     o.optInt("separationSeconds",60).coerceIn(15,300), o.optBoolean("lowBatteryWarnings",true), o.optBoolean("lowBatteryNotified",false),
                     TrackerPresentation.icon(o.optString("icon","tag")).id)
                 tags[t.id] = t
@@ -200,7 +200,7 @@ class TrackerService : Service() {
         super.onCreate()
         loadTags()
         paused=prefs.getBoolean("paused",false)
-        log("BLE-Tracker v0.9.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
+        log("BLE-Tracker v1.0.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
         try {
             val filter=IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             if(Build.VERSION.SDK_INT>=33) registerReceiver(bluetoothReceiver,filter,Context.RECEIVER_EXPORTED)
@@ -271,7 +271,8 @@ class TrackerService : Service() {
         screenDirty=true; syncNotification(); observer?.invoke()
     }
     fun phoneIsRinging() = ringingPhoneId != null
-    fun preview(t: Tag) { playPhoneSound(t,true) }
+    fun preview(t: Tag) { if(!phoneIsRinging()) playPhoneSound(t,true) }
+    fun stopPhonePreview() { if(!phoneIsRinging() && ringtone!=null) stopPhoneSound() }
     private fun playPhoneSound(t: Tag, preview: Boolean) {
         stopRangeAudio(); stopPhoneSound()
         if (!preview) ringingPhoneId=t.id
@@ -296,7 +297,7 @@ class TrackerService : Service() {
             } catch(e: Exception) { log("Finder notification failed: ${e.message}") }
         }
         val timeout=Runnable { stopPhoneSound() }; soundTimeout=timeout
-        main.postDelayed(timeout,if(preview) 8000L else t.alarmSeconds*1000L)
+        main.postDelayed(timeout,if(preview) ProximityPolicy.PHONE_PREVIEW_MS else t.alarmSeconds*1000L)
         log("${t.name}: ${if(preview) "sound preview" else "phone finder started"}")
         observer?.invoke()
     }
@@ -328,8 +329,14 @@ class TrackerService : Service() {
         stopRangeAudio()
         getSharedPreferences("ui_preferences",MODE_PRIVATE).edit().putString("rangeSound",uri).apply()
     }
+    fun rangeDuration():Int = ProximityPolicy.soundDuration(getSharedPreferences("ui_preferences",MODE_PRIVATE).getInt("rangeSoundMs",ProximityPolicy.DEFAULT_SOUND_MS))
+    fun setRangeDuration(ms:Int) {
+        stopRangeAudio()
+        getSharedPreferences("ui_preferences",MODE_PRIVATE).edit().putInt("rangeSoundMs",ProximityPolicy.soundDuration(ms)).apply()
+    }
+    fun stopRangePreview() { if(findingId==null) stopRangeAudio() }
     fun previewRangeSound() {
-        if(!phoneIsRinging() && ringtone==null) try { playRangePulse(350) } catch(e:Exception) { log("Range sound preview failed: "+e.message) }
+        if(!phoneIsRinging() && ringtone==null) try { playRangePulse(ProximityPolicy.RANGE_PREVIEW_MS) } catch(e:Exception) { log("Range sound preview failed: "+e.message) }
     }
     private fun playRangePulse(duration:Long) {
         val uri=rangeSound()
@@ -362,12 +369,13 @@ class TrackerService : Service() {
             if(!proximityBeeps || observer==null) return
             val s=sessions[id]
             val reading=s?.smoothedRssi
+            val customMs=if(rangeSound()!=null) rangeDuration() else null
             if(s?.ready==true && reading!=null && now()-s.lastRssiAt<=4000 && !phoneIsRinging() && ringtone==null) {
                 try {
-                    playRangePulse(ProximityPolicy.pulseDuration(reading))
+                    playRangePulse(ProximityPolicy.pulseDuration(reading,customMs))
                 } catch(e:Exception) { log("Proximity tone error: ${e.message}"); setProximityBeeps(false); return }
             }
-            main.postDelayed(this,ProximityPolicy.beepInterval(reading))
+            main.postDelayed(this,ProximityPolicy.pulseInterval(reading,customMs))
         }
     }
     fun startFinding(id:String) {
@@ -564,6 +572,7 @@ class TrackerService : Service() {
     fun close(s: Session, reason: String) {
         if (sessions[s.tag.id] !== s) return
         sessions.remove(s.tag.id)
+        if(findingId==s.tag.id) stopRangeAudio()
         s.timeout?.let { main.removeCallbacks(it) }; s.timeout=null
         val g=s.gatt; s.gatt=null
         try { g?.disconnect() } catch (_:Exception) {}

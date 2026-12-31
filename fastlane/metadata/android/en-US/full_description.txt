@@ -1,0 +1,3 @@
+Find your belongings using compatible GIF-family Bluetooth LE tags. Save and name trackers, ring them, use relative signal strength and custom proximity sounds, and press the tag button to find your phone. Automatic reconnect, background monitoring, optional separation and low-battery warnings, custom icons, dark mode and local backup and restore.
+
+No accounts, advertising, analytics, Internet permission or GPS collection. Android may require Bluetooth and Location permissions for BLE discovery. Signal strength is not an exact distance or geographic position. Tested with GIF8612/OB; other devices may not be compatible.

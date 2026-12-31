@@ -9,10 +9,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,18 +25,84 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Build debug APK
+      - name: Run tests and build debug APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
-      - name: Upload APK as workflow artifact
+      - name: Upload debug APK as workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: ble-tracker-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-      - name: Create GitHub release and attach APK for version tags
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Build signed release when configured
+        id: signed
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        env:
+          BLE_KEYSTORE_BASE64: ${{ secrets.BLE_KEYSTORE_BASE64 }}
+          BLE_SIGNING_STORE_PASSWORD: ${{ secrets.BLE_SIGNING_STORE_PASSWORD }}
+          BLE_SIGNING_KEY_ALIAS: ${{ secrets.BLE_SIGNING_KEY_ALIAS }}
+          BLE_SIGNING_KEY_PASSWORD: ${{ secrets.BLE_SIGNING_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$BLE_KEYSTORE_BASE64" && -z "$BLE_SIGNING_STORE_PASSWORD" && -z "$BLE_SIGNING_KEY_ALIAS" && -z "$BLE_SIGNING_KEY_PASSWORD" ]]; then
+            echo "::warning::Release signing is not configured; tag builds will be marked as pre-releases with a debug APK."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$BLE_KEYSTORE_BASE64" || -z "$BLE_SIGNING_STORE_PASSWORD" || -z "$BLE_SIGNING_KEY_ALIAS" || -z "$BLE_SIGNING_KEY_PASSWORD" ]]; then
+            echo "::error::Incomplete release signing configuration. Set all four BLE signing secrets."
+            exit 1
+          fi
+          umask 077
+          export BLE_SIGNING_STORE_FILE="$RUNNER_TEMP/ble-tracker-release.jks"
+          trap 'rm -f "$BLE_SIGNING_STORE_FILE"' EXIT
+          printf '%s' "$BLE_KEYSTORE_BASE64" | base64 --decode > "$BLE_SIGNING_STORE_FILE"
+          unset BLE_KEYSTORE_BASE64
+          gradle --no-daemon :app:assembleRelease
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/BLE-Tracker.apk
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Verify APK signatures and privacy permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools_dir="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          for apk in app/build/outputs/apk/debug/app-debug.apk dist/BLE-Tracker.apk; do
+            [[ -f "$apk" ]] || continue
+            "$tools_dir/apksigner" verify --print-certs "$apk"
+            permissions="$("$tools_dir/aapt" dump permissions "$apk")"
+            printf '%s\n' "$permissions"
+            if grep -Eq 'android\.permission\.(INTERNET|ACCESS_BACKGROUND_LOCATION|READ_CONTACTS|READ_PHONE_STATE|ACCESS_WIFI_STATE)' <<< "$permissions"; then
+              echo "::error::Unexpected permission in $apk"
+              exit 1
+            fi
+          done
+      - name: Prepare release checksum
+        if: steps.signed.outputs.ready == 'true'
+        run: cd dist && sha256sum BLE-Tracker.apk > BLE-Tracker.apk.sha256
+      - name: Upload signed APK
+        if: steps.signed.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ble-tracker-release-apk
+          path: dist/
+          if-no-files-found: error
+      - name: Publish signed stable release
+        if: startsWith(github.ref, 'refs/tags/') && steps.signed.outputs.ready == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/BLE-Tracker.apk
+            dist/BLE-Tracker.apk.sha256
+          fail_on_unmatched_files: true
+          prerelease: false
+          generate_release_notes: true
+      - name: Publish debug preview if signing is not configured
+        if: startsWith(github.ref, 'refs/tags/') && steps.signed.outputs.ready == 'false'
         uses: softprops/action-gh-release@v2
         with:
           files: app/build/outputs/apk/debug/app-debug.apk
           fail_on_unmatched_files: true
+          prerelease: true
+          body: "Debug preview only: release signing is not configured. Back up your trackers before installing; debug signing keys may differ between builds. See docs/release-signing.md."
           generate_release_notes: true

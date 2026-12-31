@@ -10,6 +10,14 @@ class TrackerBackupTest {
         val restored=TrackerBackup.decode(TrackerBackup.encode(backup))
         assertEquals(backup.copy(tags=listOf(tag.copy(battery=null,lastSeen=0))),restored)
     }
+    @Test fun extendedSoundsAndOldBackups() {
+        val longer=backup.copy(tags=listOf(tag.copy(alarmSeconds=300)),rangeSoundMs=2000)
+        val restored=TrackerBackup.decode(TrackerBackup.encode(longer))
+        assertEquals(300,restored.tags.single().alarmSeconds)
+        assertEquals(2000,restored.rangeSoundMs)
+        val old=org.json.JSONObject(TrackerBackup.encode(backup)).apply { put("version",1); remove("rangeSoundMs") }
+        assertEquals(1000,TrackerBackup.decode(old.toString()).rangeSoundMs)
+    }
     @Test(expected=IllegalArgumentException::class) fun duplicateRejected() {
         TrackerBackup.decode(TrackerBackup.encode(backup.copy(tags=listOf(tag,tag))))
     }

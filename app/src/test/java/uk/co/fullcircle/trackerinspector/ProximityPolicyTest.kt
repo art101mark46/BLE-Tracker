@@ -14,6 +14,15 @@ class ProximityPolicyTest {
         assertTrue(ProximityPolicy.beepInterval(-40.0)<ProximityPolicy.beepInterval(-85.0))
         assertEquals(1500L,ProximityPolicy.beepInterval(null))
     }
+    @Test fun customSoundsHaveFullPlaybackAndFasterCadence() {
+        for(ms in ProximityPolicy.soundDurations) {
+            assertEquals(ms.toLong(),ProximityPolicy.pulseDuration(-40.0,ms))
+            assertTrue(ProximityPolicy.pulseInterval(-40.0,ms)<ProximityPolicy.pulseInterval(-85.0,ms))
+            for(rssi in -127..-1) assertTrue(ProximityPolicy.pulseInterval(rssi.toDouble(),ms)>ms)
+        }
+        assertEquals(1000,ProximityPolicy.soundDuration(-1))
+        assertEquals(300,ProximityPolicy.alarmDuration(300))
+    }
     @Test fun invalidReadingsAndTrend() {
         assertFalse(ProximityPolicy.valid(0))
         assertFalse(ProximityPolicy.valid(127))
