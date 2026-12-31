@@ -37,6 +37,13 @@ class MainActivity : Activity() {
     private lateinit var add: Button
     private lateinit var pause: Button
     private var dark = false
+    private var nearbyDialog: AlertDialog? = null
+    private var nearbyId: String? = null
+    private var nearbyValue: TextView? = null
+    private var nearbyTrend: TextView? = null
+    private var nearbyMeter: ProgressBar? = null
+    private var nearbyAlert: Button? = null
+    private var nearbyStopPhone: Button? = null
     private val uiPrefs by lazy { getSharedPreferences("ui_preferences", MODE_PRIVATE) }
     private val bg get() = if(dark) Color.rgb(19,24,32) else Color.rgb(242,245,249)
     private val ink get() = if(dark) Color.rgb(230,237,247) else Color.rgb(20,32,48)
@@ -149,6 +156,7 @@ class MainActivity : Activity() {
         "${when { r >= -55 -> "Strong"; r >= -75 -> "Fair"; else -> "Weak" }} signal · $r dBm"
     private fun render() {
         if (!::cards.isInitialized) return
+        if(nearbyDialog?.isShowing==true) { updateNearby(); return }
         val e=engine
         if(e==null) {
             status.text=if(missing().isNotEmpty()) "Allow Bluetooth permissions to connect." else "Starting monitoring service…"
@@ -200,6 +208,11 @@ class MainActivity : Activity() {
             b.addView(label("Battery: ${t.battery?.let { "$it%" } ?: "Unknown"}${if (!connected && t.battery != null) " (last read)" else ""}", 15, secondary))
             val rssi = if (connected) s?.rssi else seen[t.id]?.takeIf { now()-it.time < 60_000 }?.rssi
             b.addView(label("${signal(rssi)} · ${if (connected) "Connected now" else age(t.lastSeen)}", 13, secondary))
+            if(t.lowBatteryWarnings && (t.battery ?: 100)<=20) b.addView(label("Low battery · replace soon",14,if(dark) Color.rgb(255,191,112) else Color.rgb(166,85,0),true))
+            if(t.separationAlert) b.addView(label("Separation alert · ${t.separationSeconds}s delay",13,secondary))
+            val nearby=button("Find nearby",false) { showNearby(t) }
+            nearby.isEnabled=!paused && e.bluetoothOn() && t.id !in incompatible
+            b.addView(nearby)
             if (connected && s != null) {
                 b.addView(label(if (s.presses > 0) "Tag button: ${s.presses} presses · ${clock.format(Date(s.lastPress))}"
                     else if (s.listener) "Tag button listening" else "Tag button not listening", 13, secondary))
@@ -223,6 +236,63 @@ class MainActivity : Activity() {
             }
         }
     }
+    private fun showNearby(t:TrackerService.Tag) {
+        val e=engine ?: return
+        if(nearbyDialog?.isShowing==true) return
+        nearbyId=t.id
+        val panel=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(22),dp(12),dp(22),dp(12))
+        }
+        nearbyValue=label("Waiting for signal…",30,ink,true).apply { gravity=android.view.Gravity.CENTER }
+        nearbyTrend=label("",15,secondary).apply { gravity=android.view.Gravity.CENTER }
+        nearbyMeter=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+            max=100; progress=0
+            progressTintList=android.content.res.ColorStateList.valueOf(if(dark) Color.rgb(110,215,161) else Color.rgb(15,117,76))
+        }
+        panel.addView(nearbyValue)
+        panel.addView(nearbyMeter,LinearLayout.LayoutParams(-1,dp(22)))
+        panel.addView(nearbyTrend)
+        panel.addView(label("Signal strength is relative, not an exact distance. Move slowly and compare the readings.",13,secondary))
+        panel.addView(CheckBox(this).apply {
+            text="Proximity beeps"
+            setOnCheckedChangeListener { _,checked -> e.setProximityBeeps(checked) }
+        })
+        nearbyAlert=button("Alert · ring tracker") { e.sessions[t.id]?.let { e.writeAlert(it) }; updateNearby() }
+        panel.addView(nearbyAlert)
+        nearbyStopPhone=button("Stop phone sound",false) { e.stopPhoneSound(); updateNearby() }
+        panel.addView(nearbyStopPhone)
+        val dialog=AlertDialog.Builder(this).setTitle(t.name).setView(ScrollView(this).apply { addView(panel) })
+            .setPositiveButton("Done",null).create()
+        nearbyDialog=dialog
+        dialog.setOnDismissListener {
+            e.stopFinding()
+            nearbyDialog=null; nearbyId=null; nearbyValue=null; nearbyTrend=null; nearbyMeter=null; nearbyAlert=null; nearbyStopPhone=null
+            render()
+        }
+        dialog.show()
+        dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        e.startFinding(t.id)
+        updateNearby()
+    }
+    private fun updateNearby() {
+        val e=engine
+        val id=nearbyId
+        val s=if(id!=null) e?.sessions?.get(id) else null
+        val fresh=s?.ready==true && s.lastRssiAt>0 && now()-s.lastRssiAt<=4000
+        val value=if(fresh) s?.smoothedRssi else null
+        nearbyValue?.text=if(value==null) {
+            if(s?.ready==true) "Waiting for signal…" else "Reconnecting…"
+        } else "${ProximityPolicy.label(value)}\n${kotlin.math.round(value).toInt()} dBm"
+        nearbyMeter?.progress=value?.let { ProximityPolicy.strength(it) } ?: 0
+        nearbyTrend?.text=if(value==null) "No recent signal reading"
+            else ProximityPolicy.trend(s?.previousSmoothed,value)
+        val pending=s?.busy=="alert" || s?.queuedAlert!=null
+        nearbyAlert?.text=if(pending) "Sending…" else if(s?.ringing==true) "Stop alert" else "Alert · ring tracker"
+        nearbyAlert?.isEnabled=s?.ready==true && !pending
+        nearbyStopPhone?.visibility=if(e?.phoneIsRinging()==true) View.VISIBLE else View.GONE
+    }
+
     private fun enroll(d: TrackerService.Seen) {
         val e=engine ?: return
         val tags=e.tags
@@ -242,11 +312,32 @@ class MainActivity : Activity() {
         val input=EditText(this).apply { setSingleLine(true); setText(t.name); selectAll() }
         val enabled=CheckBox(this).apply { text="Find my phone when tag button is pressed"; isChecked=t.phoneFinder }
         val vibration=CheckBox(this).apply { text="Vibrate phone"; isChecked=t.vibrate }
+        val durationOptions=listOf(15,30,60,120)
+        val separationOptions=listOf(15,30,60,120,300)
+        fun timeSpinner(options:List<Int>, current:Int)=Spinner(this).apply {
+            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,options.map { "$it seconds" })
+            setSelection(options.indexOf(current).takeIf { it>=0 } ?: options.indexOf(60))
+        }
+        val duration=timeSpinner(durationOptions,t.alarmSeconds)
+        val separation=CheckBox(this).apply { text="Notify if tracker disconnects"; isChecked=t.separationAlert }
+        val separationDelay=timeSpinner(separationOptions,t.separationSeconds)
+        val batteryWarning=CheckBox(this).apply { text="Low battery warning (20%)"; isChecked=t.lowBatteryWarnings }
+        fun storeSettings() {
+            t.name=input.text.toString().trim().take(60).ifBlank { t.name }
+            t.phoneFinder=enabled.isChecked; t.vibrate=vibration.isChecked
+            t.alarmSeconds=durationOptions[duration.selectedItemPosition.coerceIn(durationOptions.indices)]
+            t.separationAlert=separation.isChecked
+            t.separationSeconds=separationOptions[separationDelay.selectedItemPosition.coerceIn(separationOptions.indices)]
+            t.lowBatteryWarnings=batteryWarning.isChecked
+            e.updateAlertSettings(t)
+        }
         form.addView(input); form.addView(enabled); form.addView(vibration)
+        form.addView(label("Phone alarm duration",14,secondary)); form.addView(duration)
+        form.addView(separation); form.addView(label("Disconnection delay",14,secondary)); form.addView(separationDelay)
+        form.addView(batteryWarning)
         form.addView(label("Choose a system alarm sound, or use the default.",13,secondary))
         form.addView(button("Choose phone alert sound",false) {
-            t.name=input.text.toString().trim().take(60).ifBlank { t.name }
-            t.phoneFinder=enabled.isChecked; t.vibrate=vibration.isChecked; e.saveTags()
+            storeSettings()
             pendingSoundTag=t.id
             try {
                 startActivityForResult(Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
@@ -258,20 +349,19 @@ class MainActivity : Activity() {
             } catch(ex:Exception) { Toast.makeText(this,"Sound picker unavailable",Toast.LENGTH_SHORT).show() }
         })
         form.addView(button("Preview phone sound",false) {
-            t.vibrate=vibration.isChecked; e.preview(t)
+            e.preview(t.copy(vibrate=vibration.isChecked))
         })
         form.addView(button("Stop preview",false) { e.stopPhoneSound() })
         AlertDialog.Builder(this).setTitle("Tracker settings")
             .setMessage("${t.advertisedName} · ID …${t.id.takeLast(8)}").setView(ScrollView(this).apply { addView(form) })
             .setPositiveButton("Save") { _, _ ->
-                t.name=input.text.toString().trim().take(60).ifBlank { t.name }
-                t.phoneFinder=enabled.isChecked; t.vibrate=vibration.isChecked; e.saveTags(); render()
+                storeSettings(); render()
             }.setNeutralButton("Forget") { _, _ ->
                 AlertDialog.Builder(this).setTitle("Forget ${t.name}?")
                     .setMessage("This removes the saved name and stops automatic reconnection.")
                     .setPositiveButton("Forget") { _, _ ->
                         e.sessions[t.id]?.let { e.close(it,"forgotten") }
-                        e.tags.remove(t.id); e.incompatible.remove(t.id); e.retry.remove(t.id); e.saveTags(); render()
+                        e.clearTagNotices(t.id); e.tags.remove(t.id); e.incompatible.remove(t.id); e.retry.remove(t.id); e.saveTags(); render()
                     }.setNegativeButton("Cancel",null).show()
             }.setNegativeButton("Close",null).show()
     }
@@ -331,6 +421,7 @@ class MainActivity : Activity() {
         if (missing().isEmpty()) startMonitor() else requestAccess()
     }
     override fun onStop() {
+        nearbyDialog?.dismiss(); engine?.stopFinding()
         engine?.observer=null
         if(bound) { unbindService(connection); bound=false }
         engine=null
