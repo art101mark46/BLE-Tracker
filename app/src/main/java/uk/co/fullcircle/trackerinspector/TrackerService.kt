@@ -1,0 +1,479 @@
+package uk.co.fullcircle.trackerinspector
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.bluetooth.*
+import android.bluetooth.le.*
+import android.content.*
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.location.LocationManager
+import android.os.*
+import android.view.View
+import android.widget.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+import android.app.Service
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.net.Uri
+
+class TrackerService : Service() {
+    private fun uuid(short: String) = UUID.fromString("0000$short-0000-1000-8000-00805f9b34fb")
+    private val service = uuid("ffe0")
+    private val notify = uuid("ffe1")
+    private val alertService = uuid("1802")
+    private val alertLevel = uuid("2a06")
+    private val batteryService = uuid("180f")
+    private val batteryLevel = uuid("2a19")
+    private val cccd = uuid("2902")
+    private val main = Handler(Looper.getMainLooper())
+    val clock = SimpleDateFormat("HH:mm:ss", Locale.UK)
+    val logs = ArrayDeque<String>()
+
+    data class Tag(val id: String, val advertisedName: String, var address: String,
+        var name: String, var battery: Int? = null, var lastSeen: Long = 0L,
+        var phoneFinder: Boolean = false, var soundUri: String? = null, var vibrate: Boolean = true)
+    data class Seen(val id: String, val name: String, val device: BluetoothDevice,
+        val rssi: Int, val time: Long)
+    class Session(val tag: Tag) {
+        var gatt: BluetoothGatt? = null
+        var ready = false
+        var ringing = false
+        var busy = ""
+        var requestedAlert = 0
+        var timeout: Runnable? = null
+        var rssi: Int? = null
+        var listener = false
+        var presses = 0
+        var lastPress = 0L
+        var nextRssi = 0L
+        var queuedAlert: Int? = null
+    }
+
+    val tags = linkedMapOf<String, Tag>()
+    val seen = linkedMapOf<String, Seen>()
+    val sessions = linkedMapOf<String, Session>()
+    val retry = mutableMapOf<String, Long>()
+    val incompatible = mutableSetOf<String>()
+    private var active = false
+    var enrolling = false
+    var scan: ScanCallback? = null
+    private var scanner: BluetoothLeScanner? = null
+    private var scanStart = 0L
+    private var lastScanStart = -100_000L
+    private var nextScan = 0L
+    private var bluetoothWasOn = false
+    private var callbacks = 0
+    private var lastRender = 0L
+    var statusMessage = ""
+    var screenDirty = true
+    var paused = false
+    private val prefs by lazy { getSharedPreferences("saved_trackers_v1", MODE_PRIVATE) }
+    fun now() = SystemClock.elapsedRealtime()
+    private fun log(msg: String) {
+        if (logs.size >= 600) logs.removeFirst()
+        logs.addLast("${clock.format(Date())}  $msg")
+    }
+    fun message(msg: String) { statusMessage = msg; log(msg); screenDirty = true }
+    private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02X".format(it.toInt() and 255) }
+    private fun adapter() = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+    private fun allowed(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+    private fun missing(): List<String> = buildList {
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (!allowed(Manifest.permission.BLUETOOTH_SCAN)) add(Manifest.permission.BLUETOOTH_SCAN)
+            if (!allowed(Manifest.permission.BLUETOOTH_CONNECT)) add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (!allowed(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            add(Manifest.permission.ACCESS_FINE_LOCATION); add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+    }
+    fun bluetoothOn() = try { adapter()?.isEnabled == true } catch (_: Exception) { false }
+    fun locationOn(): Boolean {
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        return if (Build.VERSION.SDK_INT >= 28) lm.isLocationEnabled
+        else lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+    }
+
+    private fun loadTags() {
+        try {
+            val arr = JSONArray(prefs.getString("tags", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val t = Tag(o.getString("id"), o.getString("advertisedName"), o.getString("address"),
+                    o.getString("name"), if (o.isNull("battery")) null else o.optInt("battery").takeIf { it in 0..100 },
+                    o.optLong("lastSeen"), o.optBoolean("phoneFinder", false),
+                    o.optString("soundUri").takeIf { it.isNotBlank() && it != "null" }, o.optBoolean("vibrate", true))
+                tags[t.id] = t
+            }
+        } catch (e: Exception) { log("Saved tracker load error: ${e.message}") }
+    }
+    fun saveTags() {
+        val arr = JSONArray()
+        tags.values.forEach { t -> arr.put(JSONObject().apply {
+            put("id", t.id); put("advertisedName", t.advertisedName); put("address", t.address)
+            put("name", t.name); put("battery", t.battery ?: JSONObject.NULL); put("lastSeen", t.lastSeen)
+            put("phoneFinder",t.phoneFinder); put("soundUri",t.soundUri ?: JSONObject.NULL); put("vibrate",t.vibrate)
+        }) }
+        prefs.edit().putString("tags", arr.toString()).apply()
+    }
+
+    var observer: (() -> Unit)? = null
+    private var ringingPhoneId: String? = null
+    private var ringtone: Ringtone? = null
+    private var soundTimeout: Runnable? = null
+    private var lastNotification = ""
+    private val binder = LocalBinder()
+    inner class LocalBinder : Binder() { fun service() = this@TrackerService }
+    override fun onBind(intent: Intent?) = binder
+    override fun onCreate() {
+        super.onCreate()
+        loadTags()
+        paused=prefs.getBoolean("paused",false)
+        log("BLE-Tracker v0.5.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
+        val manager = (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+        manager.createNotificationChannel(NotificationChannel("monitor","Tracker connections",NotificationManager.IMPORTANCE_LOW))
+        manager.createNotificationChannel(NotificationChannel("finder","Find my phone",NotificationManager.IMPORTANCE_HIGH).apply {
+            setSound(null,null); enableVibration(false)
+        })
+    }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (missing().isNotEmpty()) { stopSelf(); return START_NOT_STICKY }
+
+        val notification = monitorNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(41,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            else startForeground(41,notification)
+        } catch (e: Exception) { log("Foreground service start failed: ${e.message}"); stopSelf(); return START_NOT_STICKY }
+        if (!active) {
+            active=true; nextScan=now(); bluetoothWasOn=bluetoothOn()
+            main.removeCallbacks(tick); main.post(tick)
+        }
+        when(intent?.action) {
+            "STOP_SOUND" -> stopPhoneSound()
+            "PAUSE" -> setMonitoringPaused(true)
+            "RESUME" -> setMonitoringPaused(false)
+        }
+        return START_STICKY
+    }
+    override fun onDestroy() {
+        active=false; main.removeCallbacks(tick); stopPhoneSound(); stopScan("service stopped")
+        closeAll("service stopped"); saveTags(); observer=null; main.removeCallbacksAndMessages(null)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+    private fun serviceAction(action: String, code: Int) = PendingIntent.getService(this,code,
+        Intent(this,TrackerService::class.java).setAction(action),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    private fun openApp() = PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    private fun monitorText() = if (paused) "Monitoring paused" else if (!bluetoothOn()) "Bluetooth off · waiting"
+        else "${sessions.values.count { it.ready }} of ${tags.size} trackers connected"
+    private fun monitorNotification() = Notification.Builder(this,"monitor")
+        .setSmallIcon(android.R.drawable.stat_notify_sync).setContentTitle("BLE-Tracker")
+        .setContentText(monitorText()).setContentIntent(openApp()).setOngoing(true)
+        .setOnlyAlertOnce(true).addAction(Notification.Action.Builder(null, if (paused) "Resume" else "Pause",
+            serviceAction(if (paused) "RESUME" else "PAUSE",2)).build()).build()
+    private fun syncNotification() {
+        val text=monitorText()
+        if (text==lastNotification) return
+        lastNotification=text
+        try { (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(41,monitorNotification()) }
+        catch (e: Exception) { log("Monitor notification: ${e.message}") }
+    }
+    fun setMonitoringPaused(value: Boolean) {
+        paused=value
+        prefs.edit().putBoolean("paused",value).apply()
+        if (paused) { enrolling=false; stopScan("paused"); closeAll("paused"); stopPhoneSound() }
+        else { retry.clear(); incompatible.clear(); nextScan=now() }
+        screenDirty=true; syncNotification(); observer?.invoke()
+    }
+    fun phoneIsRinging() = ringingPhoneId != null
+    fun preview(t: Tag) { playPhoneSound(t,true) }
+    private fun playPhoneSound(t: Tag, preview: Boolean) {
+        stopPhoneSound()
+        if (!preview) ringingPhoneId=t.id
+        try {
+            val uri=t.soundUri?.let { Uri.parse(it) } ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            val sound=RingtoneManager.getRingtone(this,uri) ?: RingtoneManager.getRingtone(this,RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
+            ringtone=sound
+            sound?.audioAttributes=AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            if(Build.VERSION.SDK_INT>=28) sound?.isLooping=true
+            sound?.play()
+        } catch(e: Exception) { log("Phone alert sound failed: ${e.message}") }
+        if(t.vibrate && !preview) try {
+            (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator).vibrate(VibrationEffect.createWaveform(longArrayOf(0,400,600),0))
+        } catch(e: Exception) { log("Vibration error: ${e.message}") }
+        if(!preview) {
+            try {
+                val n=Notification.Builder(this,"finder").setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                    .setContentTitle("Find my phone").setContentText("${t.name} pressed · tap to open")
+                    .setContentIntent(openApp()).setOngoing(true).setOnlyAlertOnce(true)
+                    .addAction(Notification.Action.Builder(null,"Stop sound",serviceAction("STOP_SOUND",3)).build()).build()
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(42,n)
+            } catch(e: Exception) { log("Finder notification failed: ${e.message}") }
+        }
+        val timeout=Runnable { stopPhoneSound() }; soundTimeout=timeout
+        main.postDelayed(timeout,if(preview) 8000 else 60_000)
+        log("${t.name}: ${if(preview) "sound preview" else "phone finder started"}")
+        observer?.invoke()
+    }
+    fun stopPhoneSound() {
+        soundTimeout?.let { main.removeCallbacks(it) }; soundTimeout=null
+        try { ringtone?.stop() } catch (_:Exception) {}
+        ringtone=null; ringingPhoneId=null
+        try { (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator).cancel() } catch (_:Exception) {}
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(42)
+        screenDirty=true; observer?.invoke()
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!active) return
+            val on = bluetoothOn()
+            if (on != bluetoothWasOn) {
+                log("Bluetooth state changed: ${if (on) "ON" else "OFF"}")
+                stopScan("Bluetooth state changed"); closeAll("Bluetooth state changed"); seen.clear()
+                retry.clear(); nextScan = now()+1500; bluetoothWasOn=on; screenDirty=true
+            }
+            if (paused || missing().isNotEmpty() || !on || !locationOn()) {
+                if (scan != null) stopScan("Bluetooth or scan unavailable")
+                if (!on || missing().isNotEmpty()) closeAll("Bluetooth unavailable")
+            } else {
+                val wantsScan = enrolling || tags.keys.any { it !in sessions && it !in incompatible }
+                if (!wantsScan && scan != null) stopScan("all trackers connected")
+                if (scan != null && now()-scanStart >= 90_000) stopScan("scan window complete")
+                if (wantsScan && scan == null && now()>=nextScan && now()-lastScanStart>=8000) startScan()
+                if (sessions.values.none { !it.ready }) {
+                    val candidate = tags.values.firstOrNull { t ->
+                        t.id !in sessions && t.id !in incompatible && now() >= (retry[t.id] ?: 0L) &&
+                            seen[t.id]?.let { now()-it.time <= 25_000 && it.name == t.advertisedName } == true
+                    }
+                    if (candidate != null) seen[candidate.id]?.let { connect(candidate,it) }
+                }
+                sessions.values.toList().forEach { s ->
+                    if (observer != null && s.ready && s.busy.isEmpty() && s.queuedAlert == null && now()>=s.nextRssi) {
+                        s.nextRssi = now()+12_000
+                        try {
+                            if (s.gatt?.readRemoteRssi() == true) begin(s,"rssi")
+                        } catch (e: Exception) { log("RSSI read failed: ${e.message}") }
+                    }
+                }
+            }
+            if ((screenDirty && now()-lastRender >= 1500) || now()-lastRender > 15_000) {
+                screenDirty=false; lastRender=now(); observer?.invoke()
+            }
+            syncNotification()
+            main.postDelayed(this,1000)
+        }
+    }
+    private fun startScan() {
+        lastScanStart=now()
+        try {
+            val le = adapter()?.bluetoothLeScanner ?: run { nextScan=now()+8000; return }
+            val callback = object : ScanCallback() {
+                override fun onScanResult(type: Int, result: ScanResult) { main.post { if (scan === this) receive(result) } }
+                override fun onBatchScanResults(results: MutableList<ScanResult>) { main.post { if (scan === this) results.forEach { receive(it) } } }
+                override fun onScanFailed(code: Int) { main.post { if (scan === this) { stopScan("scan failed $code"); nextScan=now()+20_000; message("Scan failed ($code), retrying") } } }
+            }
+            scan=callback; scanner=le; scanStart=now(); lastScanStart=scanStart; callbacks=0
+            le.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(service)).build()),
+                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).setLegacy(true).setReportDelay(0).build(),callback)
+            log("FFE0 scan started (90s window)"); screenDirty=true
+        } catch (e: Exception) { stopScan("startScan error: ${e.message}"); nextScan=now()+20_000 }
+    }
+    fun stopScan(reason: String) {
+        val cb = scan ?: return
+        scan=null
+        try { scanner?.stopScan(cb) } catch (_: Exception) {}
+        scanner=null; nextScan=now()+8000; screenDirty=true
+        log("Scan stopped: $reason; $callbacks advertisements")
+    }
+    private fun receive(r: ScanResult) {
+        callbacks++
+        val rec = r.scanRecord ?: return
+        val name = rec.deviceName ?: return
+        // Only enroll the tested tracker family. The manufacturer prefix is a candidate
+        // stable identifier, not authenticated; do not match by display name alone.
+        if (!name.startsWith("GIF") || rec.serviceUuids?.any { it.uuid == service } != true || !r.isConnectable) return
+        val payload = rec.getManufacturerSpecificData(0x0105)
+        val id = if (payload != null && payload.size == 11) "gif:0105:${hex(payload.copyOfRange(0,6))}"
+            else "address:${r.device.address}"
+        val old = seen[id]
+        if (old != null && old.name != name) {
+            log("Identity conflict for $id; ignoring different advertised name")
+            return
+        }
+        val t = tags[id]
+        if (t != null && t.advertisedName != name) return
+        val current = Seen(id,name,r.device,r.rssi,now())
+        seen[id]=current
+        if (old==null || old.device.address != r.device.address) {
+            log("Detected $name ID=$id address=${r.device.address} RSSI=${r.rssi}")
+        }
+        if (t != null) {
+            val update = t.address != r.device.address || System.currentTimeMillis()-t.lastSeen>30_000
+            t.address=r.device.address; t.lastSeen=System.currentTimeMillis()
+            if (update) saveTags()
+        }
+        if (old==null || old.rssi != r.rssi) screenDirty=true
+    }
+
+    fun closeAll(reason: String) { sessions.values.toList().forEach { close(it,reason) } }
+    fun close(s: Session, reason: String) {
+        if (sessions[s.tag.id] !== s) return
+        sessions.remove(s.tag.id)
+        s.timeout?.let { main.removeCallbacks(it) }; s.timeout=null
+        val g=s.gatt; s.gatt=null
+        try { g?.disconnect() } catch (_:Exception) {}
+        try { g?.close() } catch (_:Exception) {}
+        seen.remove(s.tag.id) // require a fresh advertisement before reconnecting
+        retry[s.tag.id]=now()+5000
+        if (s.ready) { s.tag.lastSeen=System.currentTimeMillis(); saveTags() }
+        log("${s.tag.name}: GATT closed ($reason)"); screenDirty=true
+    }
+    private fun valid(s: Session, g: BluetoothGatt) = active && sessions[s.tag.id] === s && s.gatt === g
+    private fun finish(s: Session) {
+        s.timeout?.let { main.removeCallbacks(it) }; s.timeout=null; s.busy=""; screenDirty=true
+        main.post { if (sessions[s.tag.id]===s && s.busy.isEmpty() && s.queuedAlert!=null) sendQueued(s) }
+    }
+    private fun begin(s: Session, op: String, duration: Long = 10_000) {
+        s.busy=op
+        s.timeout?.let { main.removeCallbacks(it) }
+        val timeout=Runnable { if (sessions[s.tag.id]===s && s.busy==op) close(s,"$op timeout") }
+        s.timeout=timeout; main.postDelayed(timeout,duration); screenDirty=true
+    }
+    private fun connect(t: Tag,d: Seen) {
+        if (t.id in sessions || !active) return
+        val s=Session(t); s.rssi=d.rssi; sessions[t.id]=s
+        log("${t.name}: connecting to ${d.device.address} from fresh advertisement")
+        try {
+            s.gatt=d.device.connectGatt(this,false,object: BluetoothGattCallback() {
+                override fun onConnectionStateChange(g:BluetoothGatt,st:Int,newState:Int) { main.post {
+                    if (!valid(s,g)) return@post
+                    log("${t.name}: GATT state=$newState status=$st")
+                    if (st==0 && newState==BluetoothProfile.STATE_CONNECTED) {
+                        try { if (!g.discoverServices()) close(s,"discovery rejected") }
+                        catch(e:Exception) { close(s,"discovery error: ${e.message}") }
+                    } else if (newState==BluetoothProfile.STATE_DISCONNECTED || st!=0) close(s,"status $st")
+                } }
+                override fun onServicesDiscovered(g:BluetoothGatt,st:Int) { main.post {
+                    if (!valid(s,g)) return@post
+                    if (st!=0) { close(s,"service discovery status $st"); return@post }
+                    val al=g.getService(alertService)?.getCharacteristic(alertLevel)
+                    val nt=g.getService(service)?.getCharacteristic(notify)
+                    g.services.forEach { svc ->
+                        log("${t.name}: service ${svc.uuid}")
+                        svc.characteristics.forEach { ch -> log("  ${ch.uuid} properties=${ch.properties} descriptors=${ch.descriptors.joinToString { it.uuid.toString() }}") }
+                    }
+                    if (al==null || al.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE==0 ||
+                        nt==null || nt.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY==0) {
+                        incompatible.add(t.id); close(s,"not compatible"); message("${t.name}: unsupported services"); return@post
+                    }
+                    finish(s); s.ready=true; s.nextRssi=now()+5000; t.lastSeen=System.currentTimeMillis(); saveTags()
+                    message("${t.name} connected"); enableListener(s,g,nt)
+                } }
+                override fun onDescriptorWrite(g:BluetoothGatt,d:BluetoothGattDescriptor,st:Int) { main.post {
+                    if (!valid(s,g) || s.busy!="subscribe" || d.uuid!=cccd || d.characteristic.uuid!=notify) return@post
+                    finish(s); s.listener=st==0
+                    log("${t.name}: standard CCCD status=$st"); readBattery(s)
+                } }
+                override fun onCharacteristicWrite(g:BluetoothGatt,ch:BluetoothGattCharacteristic,st:Int) { main.post {
+                    if (!valid(s,g) || ch.uuid!=alertLevel || s.busy!="alert") return@post
+                    finish(s)
+                    if (st==0) { s.ringing=s.requestedAlert!=0; message("${t.name}: ${if(s.ringing) "alert" else "stop alert"} sent (not remotely acknowledged)") }
+                    else message("${t.name}: alert write failed ($st)")
+                    observer?.invoke()
+                } }
+                override fun onReadRemoteRssi(g:BluetoothGatt,rssi:Int,st:Int) { main.post {
+                    if (!valid(s,g) || s.busy!="rssi") return@post
+                    finish(s); if(st==0) { s.rssi=rssi; t.lastSeen=System.currentTimeMillis() }
+                } }
+                @Suppress("DEPRECATION")
+                override fun onCharacteristicRead(g:BluetoothGatt,ch:BluetoothGattCharacteristic,st:Int) {
+                    batteryResult(s,g,ch,ch.value?.copyOf() ?: byteArrayOf(),st)
+                }
+                override fun onCharacteristicRead(g:BluetoothGatt,ch:BluetoothGattCharacteristic,value:ByteArray,st:Int) { batteryResult(s,g,ch,value.copyOf(),st) }
+                @Suppress("DEPRECATION")
+                override fun onCharacteristicChanged(g:BluetoothGatt,ch:BluetoothGattCharacteristic) { notification(s,g,ch,ch.value?.copyOf() ?: byteArrayOf()) }
+                override fun onCharacteristicChanged(g:BluetoothGatt,ch:BluetoothGattCharacteristic,value:ByteArray) { notification(s,g,ch,value.copyOf()) }
+            },BluetoothDevice.TRANSPORT_LE)
+            if(s.gatt==null) close(s,"no GATT") else begin(s,"connect",25_000)
+        } catch(e:Exception) { close(s,"connect error: ${e.message}") }
+    }
+    @Suppress("DEPRECATION")
+    private fun enableListener(s:Session,g:BluetoothGatt,ch:BluetoothGattCharacteristic) {
+        try {
+            val local=g.setCharacteristicNotification(ch,true)
+            val d=ch.getDescriptor(cccd)
+            log("${s.tag.name}: local listener=$local; standard CCCD=${d!=null}")
+            if(local && d!=null) {
+                val value=BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                val ok=if(Build.VERSION.SDK_INT>=33) g.writeDescriptor(d,value)==BluetoothStatusCodes.SUCCESS
+                    else { d.value=value; g.writeDescriptor(d) }
+                if(ok) { begin(s,"subscribe"); return }
+            } else s.listener=local
+        } catch(e:Exception) { log("Listener error: ${e.message}") }
+        readBattery(s)
+    }
+    @Suppress("DEPRECATION")
+    private fun readBattery(s:Session) {
+        val g=s.gatt ?: return
+        val ch=g.getService(batteryService)?.getCharacteristic(batteryLevel) ?: return
+        try { if(g.readCharacteristic(ch)) begin(s,"battery") }
+        catch(e:Exception) { log("Battery read error: ${e.message}") }
+    }
+    private fun batteryResult(s:Session,g:BluetoothGatt,ch:BluetoothGattCharacteristic,value:ByteArray,st:Int) { main.post {
+        if(!valid(s,g) || ch.uuid!=batteryLevel || s.busy!="battery") return@post
+        finish(s)
+        if(st==0 && value.isNotEmpty()) { s.tag.battery=(value[0].toInt() and 255).takeIf { it in 0..100 }; saveTags() }
+        log("${s.tag.name}: battery ${s.tag.battery}, status=$st")
+    } }
+    private fun notification(s:Session,g:BluetoothGatt,ch:BluetoothGattCharacteristic,value:ByteArray) { main.post {
+        if(!valid(s,g) || ch.uuid!=notify || !s.ready) return@post
+        log("${s.tag.name}: FFE1 notification ${hex(value)}")
+        if(value.contentEquals(byteArrayOf(1))) {
+            s.presses++; s.lastPress=System.currentTimeMillis(); message("${s.tag.name} button pressed")
+            if(s.tag.phoneFinder) {
+                if(ringingPhoneId==s.tag.id) stopPhoneSound() else playPhoneSound(s.tag,false)
+            }
+            observer?.invoke()
+        }
+    } }
+    fun writeAlert(s:Session) {
+        val g=s.gatt ?: return
+        if(!valid(s,g) || !s.ready || s.busy=="alert" || s.queuedAlert!=null) return
+        s.queuedAlert=if(s.ringing) 0 else 2
+        if(s.busy.isEmpty()) sendQueued(s)
+        observer?.invoke()
+    }
+    @Suppress("DEPRECATION")
+    private fun sendQueued(s:Session) {
+        val g=s.gatt ?: return
+        if(!valid(s,g) || !s.ready || s.busy.isNotEmpty()) return
+        val level=s.queuedAlert ?: return
+        s.queuedAlert=null
+        val ch=g.getService(alertService)?.getCharacteristic(alertLevel) ?: return
+        val value=byteArrayOf(level.toByte())
+        try {
+            val ok=if(Build.VERSION.SDK_INT>=33) g.writeCharacteristic(ch,value,BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)==BluetoothStatusCodes.SUCCESS
+            else { ch.writeType=BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE; ch.value=value; g.writeCharacteristic(ch) }
+            log("${s.tag.name}: alert level $level submitted=$ok")
+            if(ok) { s.requestedAlert=level; begin(s,"alert") } else message("Alert not sent; retry")
+        } catch(e:Exception) { message("Alert error: ${e.message}") }
+        observer?.invoke()
+    }
+}
