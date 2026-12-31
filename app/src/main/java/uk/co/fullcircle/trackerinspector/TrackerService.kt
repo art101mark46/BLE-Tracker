@@ -51,7 +51,8 @@ class TrackerService : Service() {
         var name: String, var battery: Int? = null, var lastSeen: Long = 0L,
         var phoneFinder: Boolean = false, var soundUri: String? = null, var vibrate: Boolean = true,
         var alarmSeconds: Int = 60, var separationAlert: Boolean = false, var separationSeconds: Int = 60,
-        var lowBatteryWarnings: Boolean = true, var lowBatteryNotified: Boolean = false)
+        var lowBatteryWarnings: Boolean = true, var lowBatteryNotified: Boolean = false,
+        var icon: String = "tag")
     data class Seen(val id: String, val name: String, val device: BluetoothDevice,
         val rssi: Int, val time: Long)
     class Session(val tag: Tag) {
@@ -142,7 +143,8 @@ class TrackerService : Service() {
                     o.optLong("lastSeen"), o.optBoolean("phoneFinder", false),
                     o.optString("soundUri").takeIf { it.isNotBlank() && it != "null" }, o.optBoolean("vibrate", true),
                     o.optInt("alarmSeconds",60).coerceIn(15,120), o.optBoolean("separationAlert",false),
-                    o.optInt("separationSeconds",60).coerceIn(15,300), o.optBoolean("lowBatteryWarnings",true), o.optBoolean("lowBatteryNotified",false))
+                    o.optInt("separationSeconds",60).coerceIn(15,300), o.optBoolean("lowBatteryWarnings",true), o.optBoolean("lowBatteryNotified",false),
+                    TrackerPresentation.icon(o.optString("icon","tag")).id)
                 tags[t.id] = t
             }
         } catch (e: Exception) { log("Saved tracker load error: ${e.message}") }
@@ -154,9 +156,17 @@ class TrackerService : Service() {
             put("name", t.name); put("battery", t.battery ?: JSONObject.NULL); put("lastSeen", t.lastSeen)
             put("phoneFinder",t.phoneFinder); put("soundUri",t.soundUri ?: JSONObject.NULL); put("vibrate",t.vibrate)
             put("alarmSeconds",t.alarmSeconds); put("separationAlert",t.separationAlert); put("separationSeconds",t.separationSeconds)
-            put("lowBatteryWarnings",t.lowBatteryWarnings); put("lowBatteryNotified",t.lowBatteryNotified)
+            put("lowBatteryWarnings",t.lowBatteryWarnings); put("lowBatteryNotified",t.lowBatteryNotified); put("icon",t.icon)
         }) }
         prefs.edit().putString("tags", arr.toString()).apply()
+    }
+
+    fun moveTracker(id:String,direction:Int) {
+        val order=TrackerPresentation.move(tags.keys.toList(),id,direction)
+        if(order==tags.keys.toList()) return
+        val reordered=order.mapNotNull { key -> tags[key]?.let { key to it } }
+        tags.clear(); reordered.forEach { (key,tag) -> tags[key]=tag }
+        saveTags(); screenDirty=true
     }
 
     var observer: (() -> Unit)? = null
@@ -178,7 +188,7 @@ class TrackerService : Service() {
         super.onCreate()
         loadTags()
         paused=prefs.getBoolean("paused",false)
-        log("BLE-Tracker v0.7.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
+        log("BLE-Tracker v0.8.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
         try {
             val filter=IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             if(Build.VERSION.SDK_INT>=33) registerReceiver(bluetoothReceiver,filter,Context.RECEIVER_EXPORTED)

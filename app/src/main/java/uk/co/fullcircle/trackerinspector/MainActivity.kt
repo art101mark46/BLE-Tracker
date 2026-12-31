@@ -37,6 +37,13 @@ class MainActivity : Activity() {
     private lateinit var add: Button
     private lateinit var pause: Button
     private var dark = false
+    private var appearance = "system"
+    private var compact = true
+    private var page = "dashboard"
+    private lateinit var headerTitle: TextView
+    private lateinit var headerAction: Button
+    private lateinit var footer: LinearLayout
+    private lateinit var scroller: ScrollView
     private var nearbyDialog: AlertDialog? = null
     private var nearbyId: String? = null
     private var nearbyValue: TextView? = null
@@ -54,9 +61,9 @@ class MainActivity : Activity() {
             engine=(binder as TrackerService.LocalBinder).service()
             engine?.observer={ render() }
             applySelection()
-            render()
+            renderPage()
         }
-        override fun onServiceDisconnected(name: ComponentName) { engine=null; render() }
+        override fun onServiceDisconnected(name: ComponentName) { engine=null; if(page=="dashboard") render() }
     }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun now() = SystemClock.elapsedRealtime()
@@ -71,7 +78,11 @@ class MainActivity : Activity() {
         }
     }
     override fun onCreate(state: Bundle?) {
-        dark=uiPrefs.getBoolean("dark", (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES)
+        appearance=TrackerPresentation.appearance(uiPrefs.getString("appearance",null),
+            if(uiPrefs.contains("dark")) uiPrefs.getBoolean("dark",false) else null)
+        compact=uiPrefs.getBoolean("compact",true)
+        page=state?.getString("page")?.takeIf { it in listOf("dashboard","settings","diagnostics","order") } ?: "dashboard"
+        dark=appearance=="dark" || (appearance=="system" && (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES)
         setTheme(if(dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(state)
         window.statusBarColor=bg; window.navigationBarColor=bg
@@ -89,17 +100,16 @@ class MainActivity : Activity() {
             inset
         }
         val header = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
-        header.addView(label("My trackers", 25, ink, true), LinearLayout.LayoutParams(0,-2,1f))
-        header.addView(button(if(dark) "Light" else "Dark", false) {
-            uiPrefs.edit().putBoolean("dark",!dark).apply(); recreate()
-        })
-        header.addView(button("Logs", false) { showLog() })
+        headerTitle=label("My trackers", 25, ink, true)
+        header.addView(headerTitle, LinearLayout.LayoutParams(0,-2,1f))
+        headerAction=button("Settings",false) { if(page=="dashboard") showPage("settings") else goBack() }
+        header.addView(headerAction)
         root.addView(header)
         status = label("", 14, secondary)
         root.addView(status)
         cards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(ScrollView(this).apply { addView(cards); isFillViewport = true },
-            LinearLayout.LayoutParams(-1,0,1f))
+        scroller=ScrollView(this).apply { addView(cards); isFillViewport = true }
+        root.addView(scroller,LinearLayout.LayoutParams(-1,0,1f))
         add = button("+ Add tracker") {
             val e=engine
             if(e==null) { requestAccess(); if(missing().isEmpty()) startMonitor() }
@@ -111,17 +121,12 @@ class MainActivity : Activity() {
             engine?.let { it.setMonitoringPaused(!it.paused) }
             render()
         }
-        root.addView(add); root.addView(pause)
-        root.addView(CheckBox(this).apply {
-            text="Resume monitoring after phone restart"
-            setTextColor(secondary)
-            isChecked=getSharedPreferences("saved_trackers_v1",MODE_PRIVATE).getBoolean("resumeAfterBoot",false)
-            setOnCheckedChangeListener { _, selected ->
-                getSharedPreferences("saved_trackers_v1",MODE_PRIVATE).edit().putBoolean("resumeAfterBoot",selected).apply()
-            }
-        })
+        footer=LinearLayout(this).apply { gravity=android.view.Gravity.CENTER_VERTICAL }
+        footer.addView(add,LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=dp(8) })
+        footer.addView(pause,LinearLayout.LayoutParams(0,-2,1f))
+        root.addView(footer)
         setContentView(root)
-        render()
+        renderPage()
     }
     private fun label(s: String, size: Int, color: Int = ink, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size.toFloat(); setTextColor(color)
@@ -133,8 +138,14 @@ class MainActivity : Activity() {
     }
     private fun button(s: String, primary: Boolean = true, click: () -> Unit) = Button(this).apply {
         text = s; isAllCaps = false; textSize = 14f
-        setTextColor(if (primary) { if(dark) Color.rgb(12,25,44) else Color.WHITE } else blue)
-        background = shape(if (primary) blue else if(dark) Color.rgb(35,49,68) else Color.rgb(228,236,248), 10)
+        val fg=if(primary) { if(dark) Color.rgb(12,25,44) else Color.WHITE } else blue
+        val normal=if(primary) blue else if(dark) Color.rgb(35,49,68) else Color.rgb(228,236,248)
+        setTextColor(android.content.res.ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled),intArrayOf()),intArrayOf(secondary,fg)))
+        background=android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(-android.R.attr.state_enabled),shape(if(dark) Color.rgb(42,48,59) else Color.rgb(225,229,234),10))
+            addState(intArrayOf(android.R.attr.state_pressed),shape(if(dark) Color.rgb(76,91,118) else Color.rgb(185,209,244),10))
+            addState(intArrayOf(),shape(normal,10))
+        }
         minHeight = dp(44); minimumHeight = dp(44); setPadding(dp(12),dp(7),dp(12),dp(7))
         setOnClickListener { click() }
         layoutParams = LinearLayout.LayoutParams(-2,-2).apply { setMargins(0,dp(4),dp(6),dp(4)) }
@@ -157,6 +168,7 @@ class MainActivity : Activity() {
     private fun render() {
         if (!::cards.isInitialized) return
         if(nearbyDialog?.isShowing==true) { updateNearby(); return }
+        if(page!="dashboard") return
         val e=engine
         if(e==null) {
             status.text=if(missing().isNotEmpty()) "Allow Bluetooth permissions to connect." else "Starting monitoring service…"
@@ -190,6 +202,7 @@ class MainActivity : Activity() {
             val connected = s?.ready == true
             val b = card()
             val row = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+            row.addView(iconView(t.icon),LinearLayout.LayoutParams(dp(48),dp(48)).apply { marginEnd=dp(10) })
             val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             names.addView(label(t.name, 19, ink, true))
             val connection = when {
@@ -204,25 +217,38 @@ class MainActivity : Activity() {
             row.addView(names, LinearLayout.LayoutParams(0,-2,1f))
             row.addView(button("Edit", false) { edit(t) })
             b.addView(row)
-            b.addView(label(if(t.phoneFinder) "Phone finder enabled" else "Phone finder off",13,secondary))
-            b.addView(label("Battery: ${t.battery?.let { "$it%" } ?: "Unknown"}${if (!connected && t.battery != null) " (last read)" else ""}", 15, secondary))
-            val rssi = if (connected) s?.rssi else seen[t.id]?.takeIf { now()-it.time < 60_000 }?.rssi
-            b.addView(label("${signal(rssi)} · ${if (connected) "Connected now" else age(t.lastSeen)}", 13, secondary))
+            val rssi=if(connected) s?.rssi else seen[t.id]?.takeIf { now()-it.time<60_000L }?.rssi
+            val battery="Battery: ${t.battery?.let { "$it%" } ?: "Unknown"}${if(!connected && t.battery!=null) " (last read)" else ""}"
+            if(compact) {
+                b.addView(label("$battery  ·  ${signal(rssi)}",14,secondary))
+                if(!connected) b.addView(label(age(t.lastSeen),13,secondary))
+            } else {
+                b.addView(label(if(t.phoneFinder) "Phone finder enabled" else "Phone finder off",13,secondary))
+                b.addView(label(battery,15,secondary))
+                b.addView(label("${signal(rssi)} · ${if(connected) "Connected now" else age(t.lastSeen)}",13,secondary))
+                if(connected && s!=null) b.addView(label(if(s.presses>0) "Tag button: ${s.presses} presses · ${clock.format(Date(s.lastPress))}"
+                    else if(s.listener) "Tag button listening" else "Tag button not listening",13,secondary))
+            }
+            if(rssi!=null && connected) b.addView(ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+                max=100; progress=ProximityPolicy.strength(rssi.toDouble())
+                progressTintList=android.content.res.ColorStateList.valueOf(if(dark) Color.rgb(110,215,161) else Color.rgb(15,117,76))
+                contentDescription="Relative signal strength"
+            },LinearLayout.LayoutParams(-1,dp(8)).apply { topMargin=dp(4) })
             if(t.lowBatteryWarnings && (t.battery ?: 100)<=20) b.addView(label("Low battery · replace soon",14,if(dark) Color.rgb(255,191,112) else Color.rgb(166,85,0),true))
-            if(t.separationAlert) b.addView(label("Separation alert · ${t.separationSeconds}s delay",13,secondary))
+            if(t.separationAlert && !compact) b.addView(label("Separation alert · ${t.separationSeconds}s delay",13,secondary))
+            val actions=LinearLayout(this).apply { gravity=android.view.Gravity.CENTER_VERTICAL }
             val nearby=button("Find nearby",false) { showNearby(t) }
             nearby.isEnabled=!paused && e.bluetoothOn() && t.id !in incompatible
-            b.addView(nearby)
-            if (connected && s != null) {
-                b.addView(label(if (s.presses > 0) "Tag button: ${s.presses} presses · ${clock.format(Date(s.lastPress))}"
-                    else if (s.listener) "Tag button listening" else "Tag button not listening", 13, secondary))
+            actions.addView(nearby,LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=dp(8) })
+            if(connected && s!=null) {
                 val pending=s.busy=="alert" || s.queuedAlert!=null
-                val alert = button(if(pending) "Sending…" else if (s.ringing) "Stop alert" else "Alert · identify tag") { e.writeAlert(s); render() }
-                alert.isEnabled = !pending
-                b.addView(alert)
-            } else if (t.id in incompatible) b.addView(button("Retry", false) {
-                incompatible.remove(t.id); e.retry.remove(t.id); e.screenDirty = true
-            })
+                val alert=button(if(pending) "Sending…" else if(s.ringing) "Stop alert" else "Alert") { e.writeAlert(s); render() }
+                alert.isEnabled=!pending
+                actions.addView(alert,LinearLayout.LayoutParams(0,-2,1f))
+            } else if(t.id in incompatible) actions.addView(button("Retry",false) {
+                incompatible.remove(t.id); e.retry.remove(t.id); e.screenDirty=true; render()
+            },LinearLayout.LayoutParams(0,-2,1f))
+            b.addView(actions)
         }
         if (enrolling) {
             card().apply {
@@ -236,6 +262,126 @@ class MainActivity : Activity() {
             }
         }
     }
+    private fun iconView(id:String) = TextView(this).apply {
+        text=TrackerPresentation.icon(id).glyph
+        textSize=25f; gravity=android.view.Gravity.CENTER
+        background=shape(if(dark) Color.rgb(40,52,70) else Color.rgb(233,239,249),12)
+        contentDescription=TrackerPresentation.icon(id).label
+    }
+    private fun iconPicker(selected:String)=Spinner(this).apply {
+        adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,TrackerPresentation.icons.map { "${it.glyph}  ${it.label}" })
+        setSelection(TrackerPresentation.icons.indexOfFirst { it.id==selected }.coerceAtLeast(0))
+    }
+    private fun pickedIcon(picker:Spinner)=TrackerPresentation.icons.getOrElse(picker.selectedItemPosition){TrackerPresentation.icons.first()}.id
+
+    private fun showPage(target:String) {
+        page=target; renderPage(); scroller.scrollTo(0,0)
+    }
+    private fun goBack() { showPage(if(page in listOf("order","diagnostics")) "settings" else "dashboard") }
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() { if(page!="dashboard") goBack() else super.onBackPressed() }
+    private fun renderPage() {
+        if(!::cards.isInitialized) return
+        headerTitle.text=when(page) { "settings"->"Settings"; "order"->"Tracker order"; "diagnostics"->"Diagnostics"; else->"My trackers" }
+        headerAction.text=if(page=="dashboard") "Settings" else "Back"
+        footer.visibility=if(page=="dashboard") View.VISIBLE else View.GONE
+        status.visibility=if(page=="dashboard") View.VISIBLE else View.GONE
+        when(page) {
+            "settings" -> renderSettings()
+            "order" -> renderOrder()
+            "diagnostics" -> renderDiagnostics()
+            else -> render()
+        }
+    }
+    private fun renderSettings() {
+        cards.removeAllViews()
+        card().apply {
+            addView(label("Appearance",19,ink,true))
+            val modes=listOf("system","light","dark")
+            val group=RadioGroup(this@MainActivity).apply { orientation=RadioGroup.VERTICAL }
+            modes.forEach { mode ->
+                val radio=RadioButton(this@MainActivity).apply {
+                    id=View.generateViewId(); text=mode.replaceFirstChar { it.uppercase() }; setTextColor(ink)
+                    isChecked=appearance==mode
+                }
+                group.addView(radio)
+                if(appearance==mode) group.check(radio.id)
+            }
+            group.setOnCheckedChangeListener { g,id ->
+                val index=(0 until g.childCount).firstOrNull { g.getChildAt(it).id==id } ?: return@setOnCheckedChangeListener
+                if(modes[index]!=appearance) {
+                    uiPrefs.edit().putString("appearance",modes[index]).apply()
+                    recreate()
+                }
+            }
+            addView(group)
+            addView(CheckBox(this@MainActivity).apply {
+                text="Compact tracker cards"; setTextColor(ink); isChecked=compact
+                setOnCheckedChangeListener { _,checked -> compact=checked; uiPrefs.edit().putBoolean("compact",checked).apply() }
+            })
+        }
+        card().apply {
+            addView(label("Monitoring",19,ink,true))
+            addView(CheckBox(this@MainActivity).apply {
+                text="Resume after phone restart"; setTextColor(ink)
+                val p=getSharedPreferences("saved_trackers_v1",MODE_PRIVATE)
+                isChecked=p.getBoolean("resumeAfterBoot",false)
+                setOnCheckedChangeListener { _,checked -> p.edit().putBoolean("resumeAfterBoot",checked).apply() }
+            })
+            addView(button("Arrange trackers",false) { showPage("order") })
+        }
+        card().apply {
+            addView(label("Help & diagnostics",19,ink,true))
+            addView(button("View diagnostics",false) { showPage("diagnostics") })
+            addView(label("BLE-Tracker 0.8.0",14,secondary))
+            addView(label("Local Bluetooth only · no network permission",13,secondary))
+        }
+    }
+    private fun renderOrder() {
+        cards.removeAllViews()
+        val e=engine
+        val list=e?.tags?.values?.toList().orEmpty()
+        if(list.isEmpty()) card().addView(label("No saved trackers to arrange.",16,secondary))
+        list.forEachIndexed { index,t ->
+            val b=card()
+            val row=LinearLayout(this).apply { gravity=android.view.Gravity.CENTER_VERTICAL }
+            row.addView(iconView(t.icon),LinearLayout.LayoutParams(dp(44),dp(44)).apply { marginEnd=dp(10) })
+            row.addView(label(t.name,17,ink,true),LinearLayout.LayoutParams(0,-2,1f))
+            val up=button("↑",false) { e?.moveTracker(t.id,-1); renderOrder() }.apply {
+                isEnabled=index>0; contentDescription="Move ${t.name} up"
+            }
+            val down=button("↓",false) { e?.moveTracker(t.id,1); renderOrder() }.apply {
+                isEnabled=index<list.lastIndex; contentDescription="Move ${t.name} down"
+            }
+            row.addView(up); row.addView(down); b.addView(row)
+        }
+    }
+    private fun renderDiagnostics() {
+        cards.removeAllViews()
+        val e=engine
+        val snapshot=e?.logs?.joinToString("\n") ?: "Monitoring service not connected."
+        card().apply {
+            addView(label("Bluetooth & permissions",18,ink,true))
+            addView(label("${if(e?.bluetoothOn()==true) "Bluetooth on" else "Bluetooth unavailable"} · ${if(missing().isEmpty()) "Permissions granted" else "Permissions missing"}",14,secondary))
+            addView(label("${e?.sessions?.values?.count { it.ready } ?: 0} connected / ${e?.tags?.size ?: 0} saved",14,secondary))
+            addView(button("Refresh diagnostics",false) { renderDiagnostics() })
+        }
+        card().apply {
+            addView(label("Session log",18,ink,true))
+            addView(label("Review before sharing. Names and tracker identifiers may appear.",13,secondary))
+            val actions=LinearLayout(this@MainActivity)
+            actions.addView(button("Copy",false) {
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("BLE-Tracker",snapshot))
+                Toast.makeText(this@MainActivity,"Log copied",Toast.LENGTH_SHORT).show()
+            },LinearLayout.LayoutParams(0,-2,1f).apply { marginEnd=dp(8) })
+            actions.addView(button("Share",false) {
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type="text/plain"; putExtra(Intent.EXTRA_TEXT,snapshot) },"Share log"))
+            },LinearLayout.LayoutParams(0,-2,1f))
+            addView(actions)
+            addView(label(snapshot,12,secondary).apply { setTextIsSelectable(true); typeface=Typeface.MONOSPACE })
+        }
+    }
+
     private fun showNearby(t:TrackerService.Tag) {
         val e=engine ?: return
         if(nearbyDialog?.isShowing==true) return
@@ -297,11 +443,13 @@ class MainActivity : Activity() {
         val e=engine ?: return
         val tags=e.tags
         val input = EditText(this).apply { setSingleLine(true); setText("Tracker ${tags.size+1}"); selectAll() }
-        AlertDialog.Builder(this).setTitle("Name your tracker").setView(input)
+        val picker=iconPicker("tag")
+        val form=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(18),dp(8),dp(18),dp(8)); addView(input); addView(label("Item icon",14,secondary)); addView(picker) }
+        AlertDialog.Builder(this).setTitle("Name your tracker").setView(form)
             .setPositiveButton("Save") { _, _ ->
                 if (d.id in tags) return@setPositiveButton
                 val t = TrackerService.Tag(d.id, d.name, d.device.address, input.text.toString().trim().take(60).ifBlank { d.name },
-                    lastSeen = System.currentTimeMillis())
+                    lastSeen = System.currentTimeMillis(), icon=pickedIcon(picker))
                 tags[t.id] = t; e.saveTags(); e.retry.remove(t.id)
                 e.message("Saved ${t.name}. Use Alert to identify it."); render()
             }.setNegativeButton("Cancel", null).show()
@@ -310,6 +458,7 @@ class MainActivity : Activity() {
         val e=engine ?: return
         val form=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(18),dp(8),dp(18),dp(8)) }
         val input=EditText(this).apply { setSingleLine(true); setText(t.name); selectAll() }
+        val picker=iconPicker(t.icon)
         val enabled=CheckBox(this).apply { text="Find my phone when tag button is pressed"; isChecked=t.phoneFinder }
         val vibration=CheckBox(this).apply { text="Vibrate phone"; isChecked=t.vibrate }
         val durationOptions=listOf(15,30,60,120)
@@ -323,7 +472,7 @@ class MainActivity : Activity() {
         val separationDelay=timeSpinner(separationOptions,t.separationSeconds)
         val batteryWarning=CheckBox(this).apply { text="Low battery warning (20%)"; isChecked=t.lowBatteryWarnings }
         fun storeSettings() {
-            t.name=input.text.toString().trim().take(60).ifBlank { t.name }
+            t.name=input.text.toString().trim().take(60).ifBlank { t.name }; t.icon=pickedIcon(picker)
             t.phoneFinder=enabled.isChecked; t.vibrate=vibration.isChecked
             t.alarmSeconds=durationOptions[duration.selectedItemPosition.coerceIn(durationOptions.indices)]
             t.separationAlert=separation.isChecked
@@ -331,7 +480,7 @@ class MainActivity : Activity() {
             t.lowBatteryWarnings=batteryWarning.isChecked
             e.updateAlertSettings(t)
         }
-        form.addView(input); form.addView(enabled); form.addView(vibration)
+        form.addView(input); form.addView(label("Item icon",14,secondary)); form.addView(picker); form.addView(enabled); form.addView(vibration)
         form.addView(label("Phone alarm duration",14,secondary)); form.addView(duration)
         form.addView(separation); form.addView(label("Disconnection delay",14,secondary)); form.addView(separationDelay)
         form.addView(batteryWarning)
@@ -367,7 +516,7 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("soundTag",pendingSoundTag); super.onSaveInstanceState(outState)
+        outState.putString("soundTag",pendingSoundTag); outState.putString("page",page); super.onSaveInstanceState(outState)
     }
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -388,18 +537,6 @@ class MainActivity : Activity() {
         val change=pendingSelection ?: return
         pendingSelection=null
         e.tags[change.first]?.let { it.soundUri=change.second; e.saveTags(); render() }
-    }
-    private fun showLog() {
-        val snapshot = engine?.logs?.joinToString("\n") ?: "Monitoring service not connected."
-        val view = label(snapshot,12).apply { setTextIsSelectable(true); setPadding(dp(12),dp(8),dp(12),dp(8)) }
-        AlertDialog.Builder(this).setTitle("Diagnostic log").setMessage("Review before sharing: tracker names and identifiers may appear.")
-            .setView(ScrollView(this).apply { addView(view) })
-            .setPositiveButton("Copy") { _, _ ->
-                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("BLE-Tracker",snapshot))
-                Toast.makeText(this,"Log copied",Toast.LENGTH_SHORT).show()
-            }.setNeutralButton("Share") { _, _ -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                type="text/plain"; putExtra(Intent.EXTRA_TEXT,snapshot)
-            },"Share log")) }.setNegativeButton("Close",null).show()
     }
     private fun requestAccess() {
         val required = missing()
