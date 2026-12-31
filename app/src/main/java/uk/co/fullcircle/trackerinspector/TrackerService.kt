@@ -61,6 +61,7 @@ class TrackerService : Service() {
         var listener = false
         var presses = 0
         var lastPress = 0L
+        var lastButtonEventAt = -10_000L
         var nextRssi = 0L
         var queuedAlert: Int? = null
     }
@@ -79,6 +80,16 @@ class TrackerService : Service() {
     private var nextScan = 0L
     private var bluetoothWasOn = false
     private var callbacks = 0
+    private var recoveryProbe = false
+    private var scanProgressAt = 0L
+    private var receiverRegistered = false
+    private val bluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED || !active) return
+            // Trust the actual adapter state, not the broadcast extras.
+            main.removeCallbacks(tick); main.post(tick)
+        }
+    }
     private var lastRender = 0L
     var statusMessage = ""
     var screenDirty = true
@@ -144,7 +155,13 @@ class TrackerService : Service() {
         super.onCreate()
         loadTags()
         paused=prefs.getBoolean("paused",false)
-        log("BLE-Tracker v0.5.0; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
+        log("BLE-Tracker v0.5.1; Android ${Build.VERSION.RELEASE}; ${Build.MODEL}; local only; saved=${tags.size}")
+        try {
+            val filter=IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if(Build.VERSION.SDK_INT>=33) registerReceiver(bluetoothReceiver,filter,Context.RECEIVER_EXPORTED)
+            else registerReceiver(bluetoothReceiver,filter)
+            receiverRegistered=true
+        } catch(e:Exception) { log("Bluetooth state receiver unavailable: ${e.message}; polling fallback") }
         val manager = (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
         manager.createNotificationChannel(NotificationChannel("monitor","Tracker connections",NotificationManager.IMPORTANCE_LOW))
         manager.createNotificationChannel(NotificationChannel("finder","Find my phone",NotificationManager.IMPORTANCE_HIGH).apply {
@@ -171,7 +188,9 @@ class TrackerService : Service() {
         return START_STICKY
     }
     override fun onDestroy() {
-        active=false; main.removeCallbacks(tick); stopPhoneSound(); stopScan("service stopped")
+        active=false; main.removeCallbacks(tick)
+        if(receiverRegistered) { try { unregisterReceiver(bluetoothReceiver) } catch (_:Exception) {}; receiverRegistered=false }
+        stopPhoneSound(); stopScan("service stopped")
         closeAll("service stopped"); saveTags(); observer=null; main.removeCallbacksAndMessages(null)
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
@@ -232,6 +251,7 @@ class TrackerService : Service() {
         observer?.invoke()
     }
     fun stopPhoneSound() {
+        if(ringingPhoneId!=null || ringtone!=null) log("Phone alert/preview stopped")
         soundTimeout?.let { main.removeCallbacks(it) }; soundTimeout=null
         try { ringtone?.stop() } catch (_:Exception) {}
         ringtone=null; ringingPhoneId=null
@@ -247,15 +267,32 @@ class TrackerService : Service() {
             if (on != bluetoothWasOn) {
                 log("Bluetooth state changed: ${if (on) "ON" else "OFF"}")
                 stopScan("Bluetooth state changed"); closeAll("Bluetooth state changed"); seen.clear()
-                retry.clear(); nextScan = now()+1500; bluetoothWasOn=on; screenDirty=true
+                retry.clear(); recoveryProbe=on; nextScan = now()+4000; bluetoothWasOn=on; screenDirty=true
+                if(on) message("Bluetooth restored; restarting discovery after adapter settles")
             }
             if (paused || missing().isNotEmpty() || !on || !locationOn()) {
                 if (scan != null) stopScan("Bluetooth or scan unavailable")
                 if (!on || missing().isNotEmpty()) closeAll("Bluetooth unavailable")
             } else {
                 val wantsScan = enrolling || tags.keys.any { it !in sessions && it !in incompatible }
-                if (!wantsScan && scan != null) stopScan("all trackers connected")
-                if (scan != null && now()-scanStart >= 90_000) stopScan("scan window complete")
+                if (!wantsScan && scan != null) {
+                    stopScan("no missing trackers awaiting discovery"); recoveryProbe=false
+                }
+                if (scan != null && now()-scanProgressAt >= 10_000) {
+                    scanProgressAt=now()
+                    log("Scan +${(now()-scanStart)/1000}s: $callbacks advertisements, ${seen.size} recent identities; recovery=$recoveryProbe")
+                }
+                if (scan != null && recoveryProbe && now()-scanStart >= 20_000) {
+                    // A single short probe after Bluetooth ON. Don't continually cut short
+                    // ordinary scans: this tracker can be silent for longer than 30s.
+                    recoveryProbe=false
+                    if(callbacks==0) {
+                        stopScan("Bluetooth recovery watchdog: no advertisements")
+                        nextScan=now()+2000
+                        message("No advertisements after Bluetooth restart; restarting scan automatically")
+                    }
+                }
+                if (scan != null && now()-scanStart >= 90_000) stopScan("scan window complete; will retry if needed")
                 if (wantsScan && scan == null && now()>=nextScan && now()-lastScanStart>=8000) startScan()
                 if (sessions.values.none { !it.ready }) {
                     val candidate = tags.values.firstOrNull { t ->
@@ -289,10 +326,10 @@ class TrackerService : Service() {
                 override fun onBatchScanResults(results: MutableList<ScanResult>) { main.post { if (scan === this) results.forEach { receive(it) } } }
                 override fun onScanFailed(code: Int) { main.post { if (scan === this) { stopScan("scan failed $code"); nextScan=now()+20_000; message("Scan failed ($code), retrying") } } }
             }
-            scan=callback; scanner=le; scanStart=now(); lastScanStart=scanStart; callbacks=0
+            scan=callback; scanner=le; scanStart=now(); scanProgressAt=scanStart; lastScanStart=scanStart; callbacks=0
             le.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(service)).build()),
                 ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).setLegacy(true).setReportDelay(0).build(),callback)
-            log("FFE0 scan started (90s window)"); screenDirty=true
+            log("FFE0 scan started (90s window; recovery probe=$recoveryProbe)"); screenDirty=true
         } catch (e: Exception) { stopScan("startScan error: ${e.message}"); nextScan=now()+20_000 }
     }
     fun stopScan(reason: String) {
@@ -446,6 +483,12 @@ class TrackerService : Service() {
         if(!valid(s,g) || ch.uuid!=notify || !s.ready) return@post
         log("${s.tag.name}: FFE1 notification ${hex(value)}")
         if(value.contentEquals(byteArrayOf(1))) {
+            val timestamp=now()
+            if(timestamp-s.lastButtonEventAt<450L) {
+                log("${s.tag.name}: duplicate button notification suppressed")
+                return@post
+            }
+            s.lastButtonEventAt=timestamp
             s.presses++; s.lastPress=System.currentTimeMillis(); message("${s.tag.name} button pressed")
             if(s.tag.phoneFinder) {
                 if(ringingPhoneId==s.tag.id) stopPhoneSound() else playPhoneSound(s.tag,false)
